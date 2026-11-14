@@ -214,7 +214,8 @@ final class TripsplitAppUITests: XCTestCase {
         for (row, title) in [("Default payment method", "Payment method"), ("Appearance & theme", "Appearance"),
                              ("Privacy & AI", "Privacy & AI"),
                              ("Blocked accounts", "Blocked accounts"),
-                             ("Community Standards", "Community Standards"), ("Privacy Policy", "Privacy Policy")] {
+                             ("Community Standards", "Community Standards"), ("Privacy Policy", "Privacy Policy"),
+                             ("Terms of Use", "Terms of Use")] {
             tapAfterScrolling(app.buttons[row])
             XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), "\(row) should push \(title)")
             app.navigationBars[title].buttons.element(boundBy: 0).tap()

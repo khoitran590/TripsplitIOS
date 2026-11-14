@@ -1,4 +1,4 @@
-export type Phase = "auth" | "consent" | "quota" | "claude" | "gemini" | "vision" | "completion";
+export type Phase = "auth" | "consent" | "quota" | "claude" | "gemini" | "completion";
 
 /** Durations only: never store tokens, user IDs, prompts, receipt text, or URLs. */
 export class RequestTiming {

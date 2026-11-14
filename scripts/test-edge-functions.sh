@@ -180,7 +180,7 @@ set_consent() {
 echo 'Edge Functions: authentication and safe missing-provider checks'
 start_server "$local_env"
 
-functions=(delete-account send-invitation ocr-receipt parse-receipt suggest-itinerary)
+functions=(delete-account send-invitation parse-receipt suggest-itinerary)
 for function_name in "${functions[@]}"; do
   status="$(request_function "$function_name" '' '{}')"
   assert_status 401 "$status" "$function_name rejects a missing JWT"
@@ -214,8 +214,6 @@ assert_status 200 "$status" 'create local function-test trip'
 
 status="$(request_function send-invitation "$owner_token" "$(jq -nc --arg id "$trip_id" '{tripID:$id,email:"safe-missing@example.com"}')")"
 assert_status 503 "$status" 'send-invitation fails safely without Resend'
-status="$(request_function ocr-receipt "$owner_token" '{"imageBase64":"//j/2Q==","mimeType":"image/jpeg"}')"
-assert_status 503 "$status" 'ocr-receipt fails safely without Vision'
 status="$(request_function parse-receipt "$owner_token" '{"text":"Coffee 4.50"}')"
 assert_status 503 "$status" 'parse-receipt fails safely without an LLM provider'
 status="$(request_function suggest-itinerary "$owner_token" '{"location":"Localhost","days":1,"currency":"USD","totalBudget":10}')"
@@ -235,10 +233,6 @@ printf '\nLOCAL_PROVIDER_MOCKS=true\n' >> "$mock_env"
 
 echo 'Edge Functions: authenticated local provider-mock paths'
 start_server "$mock_env"
-
-status="$(request_function ocr-receipt "$owner_token" '{"imageBase64":"//j/2Q==","mimeType":"image/jpeg"}')"
-assert_status 200 "$status" 'ocr-receipt authenticated mock path'
-jq -e '.lines[0] == "Coffee 4.50"' "$response_file" >/dev/null || fail 'ocr-receipt mock response shape is invalid.'
 
 status="$(request_function parse-receipt "$owner_token" '{"text":"Coffee 4.50"}')"
 assert_status 200 "$status" 'parse-receipt authenticated mock path'

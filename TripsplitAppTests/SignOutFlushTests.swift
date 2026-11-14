@@ -20,4 +20,15 @@ final class SignOutFlushTests: XCTestCase {
         XCTAssertFalse(flushed)
         XCTAssertEqual(store.syncState, .failed)
     }
+
+    /// Search history is stored device-wide, so sign-out must clear it or the next
+    /// account on this device would see the previous user's searches.
+    func testPurgeClearsSearchHistory() async {
+        let defaults = UserDefaults.standard
+        for key in TripStore.searchHistoryKeys { defaults.set(Data([1]), forKey: key) }
+        await TripStore().purgeLocalData(for: UUID())
+        for key in TripStore.searchHistoryKeys {
+            XCTAssertNil(defaults.object(forKey: key), "\(key) survived sign-out")
+        }
+    }
 }

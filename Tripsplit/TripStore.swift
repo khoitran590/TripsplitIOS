@@ -174,6 +174,11 @@ final class TripStore {
     var profileSyncTransport: ((UserProfile, Data?, UUID) async throws -> String?)?
 
     private static let pendingDeletionsKey = "tripsplit.pendingDeletions"
+    /// The `@AppStorage` keys behind Map and Explore search history (`MapFeature.swift`,
+    /// `ExploreScreen.swift`). Add any new device-wide history key here so sign-out clears it.
+    static let searchHistoryKeys = [
+        "mapRecentSearches", "mapLastSearchCache", "mapValidatedItineraryStops", "exploreRecentSearches",
+    ]
     private struct StoredProfile: Codable {
         var name: String
         var imageData: Data?
@@ -309,6 +314,9 @@ final class TripStore {
         cancelPendingCacheWrite()
         UserDefaults.standard.removeObject(forKey: Self.profileKey(for: userID))
         UserDefaults.standard.removeObject(forKey: Self.pendingDeletionsKey)
+        // Map/Explore search history is stored device-wide, not per user, so it would
+        // otherwise be shown to the next account that signs in on this device.
+        for key in Self.searchHistoryKeys { UserDefaults.standard.removeObject(forKey: key) }
         pendingDeletions = []
         do {
             let url = Self.tripsCacheURL(for: userID)

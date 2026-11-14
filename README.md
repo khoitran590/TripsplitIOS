@@ -135,7 +135,6 @@ All Edge Functions require a signed-in user's JWT. Provider secrets stay in loca
 | --- | --- | --- |
 | `delete-account` | None | Uses local Supabase only |
 | `send-invitation` | Resend | HTTP 503 without a key; deterministic local mock in tests |
-| `ocr-receipt` | Google Cloud Vision | HTTP 503 without a key; deterministic local mock in tests |
 | `parse-receipt` | Anthropic, then Gemini fallback | HTTP 503 without a key; deterministic local mock in tests |
 | `suggest-itinerary` | Anthropic, then Gemini fallback | HTTP 503 without a key; deterministic local mock in tests |
 

@@ -807,6 +807,7 @@ struct AuthView: View {
     @State private var infoMessage: String?
     @State private var isWorking = false
     @State private var showPrivacyPolicy = false
+    @State private var showTermsOfUse = false
     /// Raw nonce for the in-flight Apple request; its SHA-256 goes to Apple, the raw
     /// value to Supabase so GoTrue can verify the identity token's `nonce` claim.
     @State private var appleNonce = ""
@@ -828,15 +829,19 @@ struct AuthView: View {
                 card
                     .animation(.snappy, value: mode)
 
-                Button("Privacy Policy") { showPrivacyPolicy = true }
-                    .font(.app(.footnote, .semibold))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 20) {
+                    Button("Terms of Use") { showTermsOfUse = true }
+                    Button("Privacy Policy") { showPrivacyPolicy = true }
+                }
+                .font(.app(.footnote, .semibold))
+                .foregroundStyle(.secondary)
             }
             .padding()
             .padding(.top, 24)
             .padding(.bottom, 80) // Clearance for the floating dock.
         }
         .sheet(isPresented: $showPrivacyPolicy) { PrivacyPolicyView() }
+        .sheet(isPresented: $showTermsOfUse) { LegalDocumentSheet(document: .termsOfUse) }
     }
 
     /// The app mark above the card, mirroring the reference's "Product Inc." lockup.
@@ -916,6 +921,14 @@ struct AuthView: View {
             }
 
             primaryButton
+
+            if mode == .signUp {
+                // The documents themselves open from the links under the card.
+                Text("By creating an account, you confirm you are at least 16 and agree to the Terms of Use and Privacy Policy.")
+                    .font(.app(.footnote))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
 
             if mode != .forgot && SupabaseConfig.appleSignInEnabled {
                 orDivider

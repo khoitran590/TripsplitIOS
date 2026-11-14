@@ -86,6 +86,7 @@ struct AppearanceSettingsView: View {
                             .monospacedDigit()
                     }
                     Slider(value: $dockTransparency, in: 0...0.55, step: 0.05)
+                        .accessibilityLabel("Dock background transparency")
                         .accessibilityValue("\(Int((dockTransparency * 100).rounded())) percent")
                 }
                 .padding(.vertical, 4)

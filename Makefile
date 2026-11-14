@@ -7,7 +7,6 @@ CHECK_BACKEND = SUPABASE_BIN="$(SUPABASE)" ./scripts/check-backend-prerequisites
 FUNCTION_ENTRIES = \
 	supabase/functions/delete-account/index.ts \
 	supabase/functions/send-invitation/index.ts \
-	supabase/functions/ocr-receipt/index.ts \
 	supabase/functions/parse-receipt/index.ts \
 	supabase/functions/suggest-itinerary/index.ts
 

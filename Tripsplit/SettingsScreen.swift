@@ -16,7 +16,7 @@ struct SettingsScreen: View {
     /// Pages pushed within Settings. Self-contained tasks with Cancel/Save (editing the
     /// profile, changing the password, deleting the account) stay sheets instead.
     private enum Page: Hashable {
-        case profile, appearance, paymentMethod, privacyAI, blockedAccounts, communityStandards, privacyPolicy
+        case profile, appearance, paymentMethod, privacyAI, blockedAccounts, communityStandards, privacyPolicy, termsOfUse
     }
 
     @State private var path: [Page] = []
@@ -140,6 +140,10 @@ struct SettingsScreen: View {
                                      iconColor: Color(hex: 0x9A7B56)) {
                         path.append(.privacyPolicy)
                     }
+                    PlainSettingsRow(icon: "doc.plaintext.fill", title: "Terms of Use",
+                                     iconColor: Color(hex: 0x6B7280)) {
+                        path.append(.termsOfUse)
+                    }
                 }
 
                 settingsSection("Support") {
@@ -197,7 +201,8 @@ struct SettingsScreen: View {
             case .privacyAI: AIPrivacyChoicesView()
             case .blockedAccounts: BlockedAccountsView()
             case .communityStandards: CommunityStandardsView()
-            case .privacyPolicy: PrivacyPolicyPage()
+            case .privacyPolicy: LegalDocumentPage(document: .privacyPolicy)
+            case .termsOfUse: LegalDocumentPage(document: .termsOfUse)
             }
         }
         .sheet(isPresented: $showPersonalInfo) {
