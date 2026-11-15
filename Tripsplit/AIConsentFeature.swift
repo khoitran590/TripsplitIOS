@@ -1,3 +1,4 @@
+import CoreLocation
 import SwiftUI
 
 enum AIConsentPurpose: String, CaseIterable, Identifiable {
@@ -97,7 +98,26 @@ actor AIConsentService {
     }
 
     func setConsent(_ granted: Bool, purpose: AIConsentPurpose, accessToken: String) async throws {
-        guard let url = URL(string: "\(SupabaseConfig.url)/rest/v1/rpc/set_ai_consent") else {
+        _ = try await rpc("set_ai_consent", purpose: purpose, accessToken: accessToken, body: [
+            "p_purpose": purpose.rawValue,
+            "p_consent_version": purpose.consentVersion,
+            "p_granted": granted,
+        ])
+    }
+
+    /// The server's record for the current consent version. The Edge Functions enforce
+    /// this same check, so it is the truth when another device granted or revoked.
+    func hasConsent(_ purpose: AIConsentPurpose, accessToken: String) async throws -> Bool {
+        let data = try await rpc("has_ai_consent", purpose: purpose, accessToken: accessToken, body: [
+            "p_purpose": purpose.rawValue,
+            "p_consent_version": purpose.consentVersion,
+        ])
+        return try JSONDecoder().decode(Bool.self, from: data)
+    }
+
+    private func rpc(_ name: String, purpose: AIConsentPurpose, accessToken: String,
+                     body: [String: Any]) async throws -> Data {
+        guard let url = URL(string: "\(SupabaseConfig.url)/rest/v1/rpc/\(name)") else {
             throw AuthError(message: "Supabase isn't configured.")
         }
         var request = URLRequest(url: url)
@@ -105,11 +125,7 @@ actor AIConsentService {
         request.setValue(SupabaseConfig.anonKey, forHTTPHeaderField: "apikey")
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "p_purpose": purpose.rawValue,
-            "p_consent_version": purpose.consentVersion,
-            "p_granted": granted,
-        ])
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await BackendSecurity.secureSession.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -118,6 +134,7 @@ actor AIConsentService {
                 statusCode: status
             )
         }
+        return data
     }
 }
 
@@ -214,8 +231,19 @@ struct AIConsentDisclosureView: View {
 struct AIPrivacyChoicesView: View {
     @AppStorage("onboardingAnalyticsEnabled") private var analyticsEnabled = true
     @Environment(TripStore.self) private var store
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var workingPurpose: AIConsentPurpose?
+    @State private var allowingPurpose: AIConsentPurpose?
     @State private var message: String?
+    /// Mirrors `AIConsentPreferences`, which is plain UserDefaults and so not observable.
+    @State private var granted: [AIConsentPurpose: Bool] = [:]
+    @State private var locationStatus = CLLocationManager().authorizationStatus
+    @State private var hasSearchHistory = AIPrivacyChoicesView.storedSearchHistory
+
+    private static var storedSearchHistory: Bool {
+        TripStore.searchHistoryKeys.contains { UserDefaults.standard.object(forKey: $0) != nil }
+    }
 
     var body: some View {
         List {
@@ -229,31 +257,104 @@ struct AIPrivacyChoicesView: View {
 
             Section {
                 ForEach(AIConsentPurpose.allCases) { purpose in
+                    let isGranted = granted[purpose] ?? false
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(LocalizedStringKey(purpose.title))
-                            Text(AIConsentPreferences.isGranted(purpose, userID: store.currentUser.id)
-                                 ? LocalizedStringKey("Allowed") : LocalizedStringKey("Not allowed"))
+                            Text(isGranted ? LocalizedStringKey("Allowed") : LocalizedStringKey("Not allowed"))
                                 .font(.app(.caption)).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if workingPurpose == purpose {
                             ProgressView()
-                        } else if AIConsentPreferences.isGranted(purpose, userID: store.currentUser.id) {
+                        } else if isGranted {
                             Button("Revoke", role: .destructive) { revoke(purpose) }
                                 // Names the purpose so the two identical buttons are
                                 // distinguishable in the VoiceOver rotor and Voice Control.
                                 .accessibilityLabel(Text("Revoke \(Text(LocalizedStringKey(purpose.title)))"))
+                        } else {
+                            // Opens the same disclosure the feature shows on first use,
+                            // so consent given here is as informed as consent given there.
+                            Button("Allow") { allowingPurpose = purpose }
+                                .accessibilityLabel(Text("Allow \(Text(LocalizedStringKey(purpose.title)))"))
                         }
                     }
                 }
+            } header: {
+                Text("Cloud AI")
             } footer: {
                 Text("Revocation blocks future cloud transfers. On-device and manual features remain available.")
             }
             if let message { Section { Text(verbatim: message).foregroundStyle(Theme.negative) } }
+
+            Section {
+                LabeledContent("Location access") { Text(locationStatusLabel) }
+                Button("Open iOS Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+            } header: {
+                Text("Location")
+            } footer: {
+                Text("Used to center the map and show nearby places. TripSplit does not store your device location. Location access is changed in iOS Settings.")
+            }
+
+            Section {
+                Button("Clear search history", role: .destructive) {
+                    for key in TripStore.searchHistoryKeys { UserDefaults.standard.removeObject(forKey: key) }
+                    hasSearchHistory = false
+                }
+                .disabled(!hasSearchHistory)
+            } header: {
+                Text("Search history")
+            } footer: {
+                Text(hasSearchHistory
+                     ? LocalizedStringKey("Recent Map and Explore searches are kept on this device only. Signing out also clears them.")
+                     : LocalizedStringKey("No recent searches are stored on this device."))
+            }
         }
         .navigationTitle("Privacy & AI")
         .onChange(of: analyticsEnabled) { _, enabled in OnboardingAnalytics.shared.setEnabled(enabled) }
+        .onChange(of: scenePhase) { _, phase in
+            // Returning from iOS Settings may have changed the permission.
+            if phase == .active { locationStatus = CLLocationManager().authorizationStatus }
+        }
+        .sheet(item: $allowingPurpose) { purpose in
+            AIConsentDisclosureView(purpose: purpose) { _ in readLocalConsent() }
+        }
+        .task { await syncConsentFromServer() }
+    }
+
+    private var locationStatusLabel: LocalizedStringKey {
+        switch locationStatus {
+        case .authorizedAlways, .authorizedWhenInUse: "Allowed"
+        case .notDetermined: "Not asked yet"
+        default: "Not allowed"
+        }
+    }
+
+    private func readLocalConsent() {
+        let userID = store.currentUser.id
+        for purpose in AIConsentPurpose.allCases {
+            granted[purpose] = AIConsentPreferences.isGranted(purpose, userID: userID)
+        }
+    }
+
+    /// Consent is cached per device, so a grant or revocation made on another device
+    /// would otherwise show the wrong state here. A purpose with no local decision and
+    /// no server grant is left undecided, so its feature still asks on first use.
+    private func syncConsentFromServer() async {
+        readLocalConsent()
+        let userID = store.currentUser.id
+        guard let token = try? await store.authorizedAccessToken() else { return }
+        for purpose in AIConsentPurpose.allCases {
+            guard let serverGranted = try? await AIConsentService.shared.hasConsent(purpose, accessToken: token),
+                  store.currentUser.id == userID else { continue }
+            let localGranted = AIConsentPreferences.isGranted(purpose, userID: userID)
+            if serverGranted != localGranted, serverGranted || localGranted {
+                AIConsentPreferences.setGranted(serverGranted, purpose: purpose, userID: userID)
+            }
+        }
+        readLocalConsent()
     }
 
     private func revoke(_ purpose: AIConsentPurpose) {
@@ -266,6 +367,7 @@ struct AIPrivacyChoicesView: View {
                 }
                 try await AIConsentService.shared.setConsent(false, purpose: purpose, accessToken: token)
                 AIConsentPreferences.setGranted(false, purpose: purpose, userID: store.currentUser.id)
+                readLocalConsent()
             } catch {
                 message = (error as? AuthError)?.message ?? "Your privacy choice could not be saved."
             }

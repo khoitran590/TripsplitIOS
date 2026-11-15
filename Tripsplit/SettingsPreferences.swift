@@ -133,6 +133,72 @@ struct PaymentPreferencesView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+/// Pushed from Settings → Profile visibility. The same switches as the profile editor's
+/// "Shown on your shared profile" card, reachable where people look for privacy controls.
+/// Changes save immediately; `profile_by_token` enforces them server-side.
+struct ProfileVisibilitySettingsView: View {
+    @Environment(TripStore.self) private var store
+
+    var body: some View {
+        List {
+            Section {
+                toggle("Bio and travel notes", \.bio)
+                toggle("Home base, languages and travel style", \.details)
+                toggle("Where I've been and favorite place", \.places)
+                toggle("Badges", \.badges)
+                toggle("Moments", \.moments)
+                toggle("Bucket list", \.bucketList)
+                toggle("Trips", \.trips)
+                toggle("Birthday (month and day only)", \.birthday)
+            } header: {
+                Text("Shown on your shared profile")
+            } footer: {
+                Text("You always see everything on your own profile. These control what other people see when they open your link.")
+            }
+        }
+        .tint(Theme.accent)
+        .navigationTitle("Profile visibility")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func toggle(_ title: LocalizedStringKey,
+                        _ keyPath: WritableKeyPath<ProfileVisibility, Bool>) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { store.userProfile.visibility[keyPath: keyPath] },
+            set: { value in store.updateVisibility { $0[keyPath: keyPath] = value } }
+        ))
+    }
+}
+
+/// Pushed from Settings → Login & security.
+struct LoginSecurityView: View {
+    @Environment(AuthStore.self) private var auth
+    @State private var showChangeEmail = false
+    @State private var showChangePassword = false
+
+    var body: some View {
+        List {
+            Section {
+                LabeledContent("Email") { Text(verbatim: auth.email ?? "") }
+                Button("Change email") { showChangeEmail = true }
+            } header: {
+                Text("Sign-in email")
+            }
+            Section {
+                Button("Change password") { showChangePassword = true }
+            } header: {
+                Text("Password")
+            } footer: {
+                Text("Signing out of TripSplit on this device also signs you out on your other devices.")
+            }
+        }
+        .navigationTitle("Login & security")
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showChangeEmail) { ChangeEmailView() }
+        .sheet(isPresented: $showChangePassword) { ChangePasswordView() }
+    }
+}
+
 /// Typeface chooser. Each row previews itself in its own font, and the sample card
 /// shows the selection at the sizes the app actually uses, so the readability of a
 /// choice is visible before it is applied.

@@ -14,15 +14,15 @@ struct SettingsScreen: View {
     @Environment(\.openURL) private var openURL
 
     /// Pages pushed within Settings. Self-contained tasks with Cancel/Save (editing the
-    /// profile, changing the password, deleting the account) stay sheets instead.
+    /// profile, deleting the account) stay sheets instead.
     private enum Page: Hashable {
         case profile, appearance, paymentMethod, privacyAI, blockedAccounts, communityStandards, privacyPolicy, termsOfUse
+        case profileVisibility, loginSecurity, downloadData
     }
 
     @State private var path: [Page] = []
     @State private var showPersonalInfo = false
     @State private var showQuickGuide = false
-    @State private var showChangePassword = false
     @State private var showDeleteAccount = false
     @State private var isSigningOut = false
     @State private var showSignOutConfirmation = false
@@ -95,7 +95,11 @@ struct SettingsScreen: View {
                     PlainSettingsRow(icon: "lock.shield.fill", title: "Login & security",
                                      value: auth.email.map { Text(verbatim: $0) },
                                      valueBelowTitle: true, iconColor: Color(hex: 0x4A5568)) {
-                        showChangePassword = true
+                        path.append(.loginSecurity)
+                    }
+                    PlainSettingsRow(icon: "square.and.arrow.down.fill", title: "Download my data",
+                                     iconColor: Color(hex: 0x0E7490)) {
+                        path.append(.downloadData)
                     }
                 }
 
@@ -127,6 +131,10 @@ struct SettingsScreen: View {
                     PlainSettingsRow(icon: "hand.raised.fill", title: "Privacy & AI",
                                      iconColor: Color(hex: 0x5B5BD6)) {
                         path.append(.privacyAI)
+                    }
+                    PlainSettingsRow(icon: "eye.fill", title: "Profile visibility",
+                                     iconColor: Color(hex: 0x2F855A)) {
+                        path.append(.profileVisibility)
                     }
                     PlainSettingsRow(icon: "hand.raised.slash.fill", title: "Blocked accounts",
                                      iconColor: Color(hex: 0xD9480F)) {
@@ -203,13 +211,13 @@ struct SettingsScreen: View {
             case .communityStandards: CommunityStandardsView()
             case .privacyPolicy: LegalDocumentPage(document: .privacyPolicy)
             case .termsOfUse: LegalDocumentPage(document: .termsOfUse)
+            case .profileVisibility: ProfileVisibilitySettingsView()
+            case .loginSecurity: LoginSecurityView()
+            case .downloadData: DownloadDataView()
             }
         }
         .sheet(isPresented: $showPersonalInfo) {
             EditProfileView()
-        }
-        .sheet(isPresented: $showChangePassword) {
-            ChangePasswordView()
         }
         .sheet(isPresented: $showDeleteAccount) {
             DeleteAccountView()

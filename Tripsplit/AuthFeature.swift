@@ -431,6 +431,14 @@ actor AuthService {
         _ = try await send("PUT", "/auth/v1/user", body: ["password": newPassword], accessToken: accessToken)
     }
 
+    /// Asks Supabase Auth to change the sign-in email. GoTrue emails a confirmation link
+    /// and keeps the old address until it is opened, so the session's email is unchanged
+    /// here; the next token refresh picks up the new one.
+    func updateEmail(accessToken: String, newEmail: String) async throws {
+        let email = try validateEmail(newEmail)
+        _ = try await send("PUT", "/auth/v1/user", body: ["email": email], accessToken: accessToken)
+    }
+
     /// Revokes refresh tokens server-side. Local state is cleared by `AuthStore` even
     /// when this best-effort network request fails, so sign-out always completes.
     func signOut(accessToken: String) async throws {
@@ -655,7 +663,10 @@ final class AuthStore {
     /// confirm their email first.
     func signUp(email: String, password: String) async throws -> Bool {
         pendingDisplayName = nil
-        switch try await AuthService.shared.signUp(email: email, password: password) {
+        let outcome = try await AuthService.shared.signUp(email: email, password: password)
+        // The sign-up card states that creating an account accepts the current terms.
+        LegalAcceptance.recordSignUp(email: email)
+        switch outcome {
         case .signedIn(let session):
             lastAuthIntent = .newRegistration
             persist(session)
@@ -722,6 +733,27 @@ final class AuthStore {
         }
 
         try await AuthService.shared.updatePassword(accessToken: verified.accessToken, newPassword: new)
+        persist(verified)
+    }
+
+    /// Requests a new sign-in email. Like a password change, the current password is
+    /// verified by re-authenticating so a borrowed unlocked phone can't move the account.
+    func changeEmail(currentPassword: String, newEmail: String) async throws {
+        guard let email = session?.email else {
+            throw AuthError(message: "You need to be signed in to change your email.")
+        }
+        guard BackendSecurity.normalizedEmail(newEmail) != BackendSecurity.normalizedEmail(email) else {
+            throw AuthError(message: "That is already your sign-in email.")
+        }
+
+        let verified: AuthSession
+        do {
+            verified = try await AuthService.shared.signIn(email: email, password: currentPassword)
+        } catch let error as AuthError where error.message.lowercased().contains("credential") {
+            throw AuthError(message: "Your current password is incorrect.")
+        }
+
+        try await AuthService.shared.updateEmail(accessToken: verified.accessToken, newEmail: newEmail)
         persist(verified)
     }
 
@@ -1168,6 +1200,94 @@ struct AuthenticationSheet: View {
 
 /// A sheet that lets a signed-in user change their password by confirming their
 /// current one and entering (and re-entering) a new one.
+/// Change-email sheet, opened from Login & security.
+struct ChangeEmailView: View {
+    @Environment(AuthStore.self) private var auth
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var newEmail = ""
+    @State private var password = ""
+    @State private var errorMessage: String?
+    @State private var isWorking = false
+    @State private var sentTo: String?
+
+    private var canSubmit: Bool {
+        BackendSecurity.isValidEmail(BackendSecurity.normalizedEmail(newEmail)) && !password.isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let sentTo {
+                    Section {
+                        Label("Confirmation sent", systemImage: "envelope.badge.fill")
+                            .font(.app(.headline))
+                        Text("Open the link we sent to \(Text(verbatim: sentTo)) to finish. Until then you keep signing in with your current email.")
+                            .font(.app(.footnote))
+                    }
+                } else {
+                    Section {
+                        TextField("New email", text: $newEmail)
+                            .textContentType(.emailAddress)
+                            .keyboardType(.emailAddress)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } header: {
+                        Text("New email")
+                    } footer: {
+                        Text("We'll send a confirmation link to the new address. Your sign-in email changes only after you open it.")
+                    }
+
+                    Section("Confirm your identity") {
+                        SecureField("Current password", text: $password)
+                            .textContentType(.password)
+                    }
+
+                    if let errorMessage {
+                        Text(verbatim: errorMessage)
+                            .font(.app(.footnote))
+                            .foregroundStyle(Theme.negative)
+                    }
+                }
+            }
+            .navigationTitle("Change Email")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isWorking)
+            .toolbar {
+                if sentTo == nil {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }.disabled(isWorking)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if sentTo != nil {
+                        Button("Done") { dismiss() }
+                    } else if isWorking {
+                        ProgressView().accessibilityLabel("Sending confirmation")
+                    } else {
+                        Button("Send") { submit() }.disabled(!canSubmit)
+                    }
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        errorMessage = nil
+        isWorking = true
+        let target = BackendSecurity.normalizedEmail(newEmail)
+        Task {
+            do {
+                try await auth.changeEmail(currentPassword: password, newEmail: target)
+                sentTo = target
+            } catch {
+                errorMessage = (error as? AuthError)?.message ?? "Your email could not be changed. Try again."
+            }
+            isWorking = false
+        }
+    }
+}
+
 struct ChangePasswordView: View {
     @Environment(AuthStore.self) private var auth
     @Environment(\.dismiss) private var dismiss

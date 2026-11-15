@@ -211,8 +211,9 @@ final class TripsplitAppUITests: XCTestCase {
 
     func testSettingsPagesPushAndReturn() throws {
         openDemoSettings()
-        for (row, title) in [("Default payment method", "Payment method"), ("Appearance & theme", "Appearance"),
-                             ("Privacy & AI", "Privacy & AI"),
+        for (row, title) in [("Login & security", "Login & security"), ("Download my data", "Download my data"),
+                             ("Default payment method", "Payment method"), ("Appearance & theme", "Appearance"),
+                             ("Privacy & AI", "Privacy & AI"), ("Profile visibility", "Profile visibility"),
                              ("Blocked accounts", "Blocked accounts"),
                              ("Community Standards", "Community Standards"), ("Privacy Policy", "Privacy Policy"),
                              ("Terms of Use", "Terms of Use")] {

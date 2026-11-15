@@ -238,7 +238,13 @@ struct ContentView: View {
             }
         }
         .safeAreaInset(edge: .top) {
-            if auth.isAuthenticated { ProfileSyncBanner().padding(.horizontal) }
+            if auth.isAuthenticated {
+                VStack(spacing: 8) {
+                    ProfileSyncBanner()
+                    LegalUpdateBanner()
+                }
+                .padding(.horizontal)
+            }
         }
         .onChange(of: selectedTab) { _, tab in
             visitedTabs.insert(tab)
