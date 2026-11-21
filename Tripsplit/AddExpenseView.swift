@@ -72,7 +72,7 @@ struct AddExpenseView: View {
                         VStack(spacing: Theme.Space.section) {
                             if !isEditing {
                                 OneTimeTipBanner(key: "tripsplit.expenseTip.\(store.currentUser.id.uuidString.lowercased())",
-                                                 icon: "person.2", message: "To share a cost, enable Pay for others and choose who participates. Review scanned items and totals before saving.")
+                                                 icon: "person.2", message: "Choose Split with group to divide a shared bill equally, by item, or by percentage — or scan a receipt to pull in items automatically.")
                             }
                             amountCard(trip)
                             if draft.items.isEmpty {
@@ -731,7 +731,7 @@ struct AddExpenseView: View {
                 .padding(.top, 12)
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(draft.payForOthers ? LocalizedStringKey(draft.method.rawValue) : "Just me")
+                    Text(draft.payForOthers ? LocalizedStringKey(draft.method.rawValue) : "Personal expense")
                         .font(Theme.Typography.rowTitle)
                     Text("Your share \(money(outcome.owed[store.currentUser.id] ?? 0, trip.currencyCode))")
                         .font(Theme.Typography.metadata).foregroundStyle(Theme.textSecondary)
@@ -788,9 +788,9 @@ struct AddExpenseView: View {
                     .font(.app(size: 18))
                     .foregroundStyle(Theme.accent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Pay for others")
+                    Text("Split with group")
                         .font(Theme.Typography.rowTitle)
-                    Text(draft.payForOthers ? "Covering other members' expenses" : "Only covering your own share")
+                    Text(draft.payForOthers ? "Dividing this bill with tripmates" : "Only covering your own personal share")
                         .font(Theme.Typography.metadata).foregroundStyle(.secondary)
                 }
                 Spacer()

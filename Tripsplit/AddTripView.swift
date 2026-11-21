@@ -234,7 +234,7 @@ struct AddTripView: View {
 
     private var tripmatesCard: some View {
         TripCard(title: "Tripmates", icon: "person.2.fill") {
-            Text("Adding a name creates a participant for splitting. It does not send an invitation. Invite people to their accounts from Members & invitations after creating the trip.")
+            Text("Add names now to start splitting bills right away. Want friends to log expenses on their own phones? Share an invite link from Members & invitations after creating the trip.")
                 .font(.app(.footnote))
                 .foregroundStyle(.secondary)
 

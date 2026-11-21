@@ -125,7 +125,7 @@ final class OnboardingUITests: XCTestCase {
         tap(friend)
         friend.typeText("Jamie\n")
         tap(app.buttons["Start planning"])
-        XCTAssertTrue(app.staticTexts["Your first shared expense"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Quick setup"].waitForExistence(timeout: 8))
         tap(app.buttons["Add your first expense"])
         let amount = app.textFields["expense-amount"]
         XCTAssertTrue(amount.waitForExistence(timeout: 5))
@@ -135,7 +135,7 @@ final class OnboardingUITests: XCTestCase {
         app.textFields["expense-title"].typeText("First dinner")
         app.buttons["Done"].tap()
         tap(app.buttons["expense-split"])
-        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Pay for others")).firstMatch)
+        tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Split with group")).firstMatch)
         tap(app.buttons["save-expense"])
         XCTAssertTrue(app.buttons["Expense saved — add another"].waitForExistence(timeout: 5))
         tap(app.buttons["See who owes what"])

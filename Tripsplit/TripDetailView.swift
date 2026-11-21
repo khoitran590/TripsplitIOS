@@ -46,11 +46,26 @@ struct TripDetailView: View {
     }
 
     @State private var detailTab: TripDetailTab = .overview
+    @State private var showPersonalBudgetSheet = false
+    @State private var personalBudgetDraft = ""
+    @State private var overviewExpenseFilter: OverviewExpenseFilter = .all
     @State private var expenseSearch = ""
     @State private var expensePayerID: Person.ID?
     @State private var expenseParticipantID: Person.ID?
     @State private var expenseReceiptOnly = false
     @State private var expenseDateWindow: ExpenseDateWindow = .all
+
+    private enum OverviewExpenseFilter: String, CaseIterable, Identifiable {
+        case all, youPaid, receipts
+        var id: Self { self }
+        var label: LocalizedStringKey {
+            switch self {
+            case .all: "All"
+            case .youPaid: "You paid"
+            case .receipts: "Receipts"
+            }
+        }
+    }
 
     private enum TripDetailTab: String, CaseIterable {
         case overview, feed
@@ -102,15 +117,8 @@ struct TripDetailView: View {
                                                            onMembers: { guidePath.append(.members) },
                                                            onExpense: { requireAuthentication(for: .addExpense) },
                                                            onBalances: { guidePath.append(.balances) })
-                                        budgetOverviewCard(trip)
-                                        balancesCard(trip, preview: true).id("settle")
-                                        itineraryCard(trip)
+                                        overviewBentoGrid(trip)
                                         recentExpensesCard(trip)
-                                        NavigationLink(value: TripPage.members) {
-                                            overviewLink("Members & invitations", icon: "person.2", value: "\(trip.members.count)")
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityIdentifier("trip-members")
                                     case .feed:
                                         TripFeedView(tripID: tripID)
                                     }
@@ -188,6 +196,11 @@ struct TripDetailView: View {
             }
             .sheet(isPresented: $showSettleInfo) {
                 SettleMathInfoView()
+            }
+            .sheet(isPresented: $showPersonalBudgetSheet) {
+                personalBudgetEditorSheet
+                    .presentationDetents([.height(260), .medium])
+                    .presentationDragIndicator(.visible)
             }
             .sheet(item: $activeSettlement) { settlement in
                 SettleView(
@@ -295,9 +308,9 @@ struct TripDetailView: View {
             }
         }
         .padding(.horizontal, Theme.Space.page)
-        .padding(.top, 112)
-        .padding(.bottom, 44)
-        .frame(maxWidth: .infinity, minHeight: 320, alignment: .bottomLeading)
+        .padding(.top, 92)
+        .padding(.bottom, 38)
+        .frame(maxWidth: .infinity, minHeight: 244, alignment: .bottomLeading)
         .background {
             TripCoverView(trip: trip)
                 .overlay {
@@ -458,13 +471,373 @@ struct TripDetailView: View {
         .readableSurface()
     }
 
+    /// Clean 2×2 Bento Summary Grid + Full-Width Actionable Lists:
+    /// - Each 1×1 Bento tile in the 2×2 grid holds ONE single primary stat and has a
+    ///   locked uniform height (`116pt`) so the grid never looks ragged or cramped.
+    /// - Full-width (`2×1`) cards sit below for multi-row transfers (`balancesCard`)
+    ///   and expenses (`recentExpensesCard`) so avatars, names, and buttons never wrap.
+    @ViewBuilder
+    private func overviewBentoGrid(_ trip: Trip) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            budgetOverviewCard(trip)
+            balancesCard(trip, preview: true).id("settle")
+            itineraryCard(trip)
+            crewBentoCard(trip)
+        } else {
+            VStack(spacing: Theme.Space.content) {
+                HStack(spacing: Theme.Space.content) {
+                    bentoBudgetTile(trip)
+                    bentoBalanceTile(trip)
+                }
+                HStack(spacing: Theme.Space.content) {
+                    bentoItineraryTile(trip)
+                    bentoCrewTile(trip)
+                }
+            }
+            balancesCard(trip, preview: true).id("settle")
+        }
+    }
+
+    /// Top-Left 1×1 Bento Tile: Personal Budget (116pt uniform height).
+    private func bentoBudgetTile(_ trip: Trip) -> some View {
+        let me = store.currentUser.id
+        let budget = trip.budget(for: me)
+        let spent = trip.spent(for: me)
+        let remaining = trip.remainingBudget(for: me)
+        let over = budget > 0 && spent > budget
+        let near = budget > 0 && spent / budget >= 0.8 && !over
+        let statusColor = over ? Theme.negative : near ? Theme.warning : Theme.positive
+
+        return Button {
+            let current = trip.budget(for: me)
+            personalBudgetDraft = current > 0 ? String(format: "%g", current) : ""
+            showPersonalBudgetSheet = true
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "wallet.bifold.fill")
+                        .font(.app(.caption, .bold))
+                        .foregroundStyle(Theme.accent)
+                    Text("Budget")
+                        .font(Theme.Typography.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.app(.caption2, .bold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Spacer(minLength: 0)
+
+                Text(money(budget > 0 ? abs(remaining) : spent, trip.currencyCode))
+                    .font(.app(.title3, .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(over ? Theme.negative : Theme.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.68)
+
+                if budget > 0 {
+                    MeterBar(fraction: min(spent / budget, 1), colors: [statusColor], track: Theme.fieldBackground, height: 5)
+                    Text(over ? "Over \(money(budget, trip.currencyCode))" : "Left of \(money(budget, trip.currencyCode))")
+                        .font(.app(.caption2, .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Text("Spent · Set budget")
+                        .font(.app(.caption2, .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 118, alignment: .topLeading)
+            .homePanel(cornerRadius: Theme.cardRadius)
+            .contentShape(.rect(cornerRadius: Theme.cardRadius))
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Top-Right 1×1 Bento Tile: Net Balance Summary (118pt uniform height).
+    private func bentoBalanceTile(_ trip: Trip) -> some View {
+        let owed = trip.remainingOwed(for: store.currentUser.id)
+        let isOwed = owed.to > 0.005
+        let iOwe = owed.by > 0.005
+
+        return NavigationLink(value: TripPage.balances) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.left.arrow.right.circle.fill")
+                        .font(.app(.caption, .bold))
+                        .foregroundStyle(Theme.accent)
+                    Text("Balances")
+                        .font(Theme.Typography.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .font(.app(.caption2, .bold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Spacer(minLength: 0)
+
+                if isOwed {
+                    Text(verbatim: "+\(money(owed.to, trip.currencyCode))")
+                        .font(.app(.title3, .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.positive)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.68)
+                    Text(iOwe ? "Owed · You owe \(money(owed.by, trip.currencyCode))" : "Owed to you")
+                        .font(.app(.caption2, .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                } else if iOwe {
+                    Text(verbatim: "-\(money(owed.by, trip.currencyCode))")
+                        .font(.app(.title3, .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.negative)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.68)
+                    Text("You owe")
+                        .font(.app(.caption2, .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Text("Settled")
+                        .font(.app(.title3, .bold))
+                        .foregroundStyle(Theme.positive)
+                        .lineLimit(1)
+                    Text("All balances clear")
+                        .font(.app(.caption2, .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 118, alignment: .topLeading)
+            .homePanel(cornerRadius: Theme.cardRadius)
+            .contentShape(.rect(cornerRadius: Theme.cardRadius))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("trip-all-balances")
+    }
+
+    /// Bottom-Left 1×1 Bento Tile: Itinerary Summary (118pt uniform height).
+    @ViewBuilder
+    private func bentoItineraryTile(_ trip: Trip) -> some View {
+        if let itinerary = trip.itinerary {
+            let planned = itinerary.days.filter { !$0.stops.isEmpty }.count
+            let nextStop = itinerary.days.flatMap(\.stops).first
+            NavigationLink {
+                ItineraryDetailView(tripID: trip.id, showsTripLink: false)
+                    .toolbar(.visible, for: .navigationBar)
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "map.fill")
+                            .font(.app(.caption, .bold))
+                            .foregroundStyle(Theme.accent)
+                        Text("Itinerary")
+                            .font(Theme.Typography.rowTitle)
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.right")
+                            .font(.app(.caption2, .bold))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Text("\(planned) of \(itinerary.days.count) days")
+                        .font(.app(.title3, .bold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+
+                    Text(nextStop?.name ?? "View daily plan")
+                        .font(.app(.caption2, .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 118, alignment: .topLeading)
+                .homePanel(cornerRadius: Theme.cardRadius)
+                .contentShape(.rect(cornerRadius: Theme.cardRadius))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("trip-itinerary")
+        } else {
+            Button { seedItinerary(trip) } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "map.fill")
+                            .font(.app(.caption, .bold))
+                            .foregroundStyle(Theme.accent)
+                        Text("Itinerary")
+                            .font(Theme.Typography.rowTitle)
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        Image(systemName: "plus")
+                            .font(.app(.caption2, .bold))
+                            .foregroundStyle(Theme.accent)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Text("Plan days")
+                        .font(.app(.title3, .bold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+
+                    Text("Tap to start itinerary")
+                        .font(.app(.caption2, .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 118, alignment: .topLeading)
+                .homePanel(cornerRadius: Theme.cardRadius)
+                .contentShape(.rect(cornerRadius: Theme.cardRadius))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("trip-itinerary")
+        }
+    }
+
+    /// Bottom-Right 1×1 Bento Tile: Crew & Invitations (118pt uniform height).
+    private func bentoCrewTile(_ trip: Trip) -> some View {
+        NavigationLink(value: TripPage.members) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2.fill")
+                        .font(.app(.caption, .bold))
+                        .foregroundStyle(Theme.accent)
+                    Text("Crew")
+                        .font(Theme.Typography.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .font(.app(.caption2, .bold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
+                Spacer(minLength: 0)
+
+                Text("\(trip.members.count) traveler\(trip.members.count == 1 ? "" : "s")")
+                    .font(.app(.title3, .bold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+
+                Text("Invite link & members")
+                    .font(.app(.caption2, .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 118, maxHeight: 118, alignment: .topLeading)
+            .homePanel(cornerRadius: Theme.cardRadius)
+            .contentShape(.rect(cornerRadius: Theme.cardRadius))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("trip-members")
+    }
+
+    private func crewBentoCard(_ trip: Trip) -> some View {
+        NavigationLink(value: TripPage.members) {
+            overviewLink("Members & invitations", icon: "person.2", value: "\(trip.members.count)")
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("trip-members")
+    }
+
+    private var personalBudgetEditorSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("How much you personally plan to spend on this trip. Only your share of expenses counts against your budget.")
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(Theme.textSecondary)
+
+                HStack(spacing: 6) {
+                    Text(currencySymbol(trip?.currencyCode ?? "USD"))
+                        .foregroundStyle(Theme.textSecondary)
+                    TextField("0.00", text: $personalBudgetDraft)
+                        .keyboardType(.decimalPad)
+                        .accessibilityLabel("Personal budget")
+                }
+                .font(Theme.Typography.amount)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Theme.fieldBackground, in: .rect(cornerRadius: 12))
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+            .background { AppBackground() }
+            .navigationTitle("Your budget")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showPersonalBudgetSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if var updated = trip {
+                            updated.budgets[store.currentUser.id] = max(0, Double(personalBudgetDraft) ?? 0)
+                            store.updateTrip(updated)
+                        }
+                        showPersonalBudgetSheet = false
+                    }
+                }
+            }
+        }
+    }
+
     private func recentExpensesCard(_ trip: Trip) -> some View {
-        let recent = trip.expenses.sorted { $0.date > $1.date }.prefix(3)
+        let me = store.currentUser.id
+        let filteredRecent = trip.expenses
+            .filter { expense in
+                switch overviewExpenseFilter {
+                case .all: true
+                case .youPaid: expense.payerID == me
+                case .receipts: expense.receiptURL?.isEmpty == false || !expense.items.isEmpty
+                }
+            }
+            .sorted { $0.date > $1.date }
+            .prefix(3)
         return TripCard(title: "Recent expenses", icon: "clock") {
-            if recent.isEmpty {
-                Text("No expenses yet").font(Theme.Typography.secondary).foregroundStyle(Theme.textSecondary)
+            if !trip.expenses.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(OverviewExpenseFilter.allCases) { filter in
+                        Button {
+                            withAnimation(.snappy) { overviewExpenseFilter = filter }
+                        } label: {
+                            Text(filter.label)
+                                .font(.app(.caption, .semibold))
+                                .foregroundStyle(overviewExpenseFilter == filter ? Theme.onAccent : Theme.ink)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    overviewExpenseFilter == filter ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.fieldBackground),
+                                    in: .capsule
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            if filteredRecent.isEmpty {
+                Text(trip.expenses.isEmpty ? "No expenses yet" : "No matching expenses")
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(Theme.textSecondary)
             } else {
-                ForEach(Array(recent.enumerated()), id: \.element.id) { index, expense in
+                ForEach(Array(filteredRecent.enumerated()), id: \.element.id) { index, expense in
                     if index > 0 { Divider() }
                     NavigationLink {
                         ExpenseDetailView(tripID: tripID, expense: expense)
@@ -570,22 +943,23 @@ struct TripDetailView: View {
                 MeterBar(fraction: min(spent / budget, 1), colors: [statusColor], track: Theme.fieldBackground, height: 8)
                     .accessibilityLabel("Budget used")
                     .accessibilityValue(Text("\(money(spent, trip.currencyCode)) of \(money(budget, trip.currencyCode))"))
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        budgetCaption(spent: spent, budget: budget, currency: trip.currencyCode)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Spacer()
-                        budgetStatus(over: over, near: near, color: statusColor)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    VStack(alignment: .leading, spacing: Theme.Space.compact) {
-                        budgetCaption(spent: spent, budget: budget, currency: trip.currencyCode)
-                        budgetStatus(over: over, near: near, color: statusColor)
-                    }
+                VStack(alignment: .leading, spacing: Theme.Space.small) {
+                    budgetCaption(spent: spent, budget: budget, currency: trip.currencyCode)
+                    budgetStatus(over: over, near: near, color: statusColor)
                 }
             } else {
                 Text("No budget set").font(Theme.Typography.metadata).foregroundStyle(Theme.textSecondary)
             }
+            Button {
+                let current = trip.budget(for: me)
+                personalBudgetDraft = current > 0 ? String(format: "%g", current) : ""
+                showPersonalBudgetSheet = true
+            } label: {
+                Label(budget > 0 ? "Edit budget" : "Set budget", systemImage: "slider.horizontal.3")
+                    .font(.app(.caption, .semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -683,7 +1057,7 @@ struct TripDetailView: View {
                     }
                 }
             }
-            if preview && !settlements.isEmpty {
+            if preview && !settlements.isEmpty && dynamicTypeSize.isAccessibilitySize {
                 NavigationLink(value: TripPage.balances) {
                     Label("View all balances", systemImage: "chevron.right")
                         .font(Theme.Typography.rowTitle)

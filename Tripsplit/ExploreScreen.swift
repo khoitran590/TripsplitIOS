@@ -35,6 +35,8 @@ struct RecScreen: View {
     @State private var communityTrips = CommunityTripsModel()
     @State private var communityGuideBeingEdited: CommunityTripGuide?
     @State private var communityReportTarget: ModerationTarget?
+    @State private var isCheckingCommunityGuide = false
+    @State private var communityCopyRetry: ExploreGatedAction?
     @FocusState private var isSearchFocused: Bool
     /// Set by the toolbar's magnifying glass. The field only exists while search is
     /// open, and focus can't land on a field that isn't in the hierarchy yet — so the
@@ -307,7 +309,7 @@ struct RecScreen: View {
         perform(action)
     }
 
-    private func perform(_ action: ExploreGatedAction) {
+    private func perform(_ action: ExploreGatedAction, afterSignIn: Bool = false) {
         switch action {
         case .save(let id):
             // Append rather than re-sort: the stored order is the save order, which is
@@ -328,19 +330,16 @@ struct RecScreen: View {
         case .createItinerary(let prefill):
             itineraryPrefill = prefill
             showCreateItinerary = true
-        case .startItinerary(let id, let startDate):
-            guard let destination = Destination.all.first(where: { $0.id == id }) else { return }
-            let trip = destination.starterTrip(creator: store.currentUser, startDate: startDate)
-            store.addTrip(trip)
-            navigationPath.append(trip.id)
+        case .startItinerary(let plan):
+            createStarterTrip(plan)
         case .submitCommunityGuide:
             showCommunitySubmission = true
-        case .startCommunityItinerary(let guideID, let startDate):
-            guard let guide = communityTrips.guides.first(where: { $0.id == guideID }) else { return }
-            let trip = guide.destination.starterTrip(creator: store.currentUser, startDate: startDate)
-            store.addTrip(trip)
-            navigationPath.append(trip.id)
-            Task { await communityTrips.recordUse(of: guideID, using: store) }
+        case .startCommunityItinerary(let guideID, let plan):
+            if afterSignIn {
+                verifyCommunityGuideForCopy(guideID, plan: plan)
+            } else if communityTrips.guides.contains(where: { $0.id == guideID }) {
+                createStarterTrip(plan, fromCommunityGuide: guideID)
+            }
         case .reportCommunityGuide(let guideID):
             guard let guide = communityTrips.guides.first(where: { $0.id == guideID }),
                   guide.authorID != store.currentUser.id else { return }
@@ -350,6 +349,51 @@ struct RecScreen: View {
                 authorID: guide.authorID,
                 label: "community guide"
             )
+        }
+    }
+
+    private func createStarterTrip(_ plan: StarterItineraryPlan, fromCommunityGuide guideID: UUID? = nil) {
+        guard store.trip(plan.id) == nil else { return }
+        let trip = plan.trip(creator: store.currentUser)
+        store.addTrip(trip)
+        navigationPath.append(trip.id)
+        if let guideID {
+            Task { await communityTrips.recordUse(of: guideID, using: store) }
+        }
+    }
+
+    private func verifyCommunityGuideForCopy(_ guideID: UUID, plan: StarterItineraryPlan) {
+        guard !isCheckingCommunityGuide, let token = auth.session?.accessToken else { return }
+        let sourcePath = navigationPath
+        let userID = TripStore.userID(fromJWT: token)
+        let retry = ExploreGatedAction.startCommunityItinerary(guideID: guideID, plan: plan)
+        isCheckingCommunityGuide = true
+        Task {
+            defer { isCheckingCommunityGuide = false }
+            do {
+                // Check by ID with the new account's permissions. The previous list
+                // can contain guest-only results or omit guides outside the first page.
+                let visible = try await store.withFreshTokenIfNeeded(initialToken: token) { token in
+                    try await CommunityTripsRepository.shared.isVisible(guideID: guideID, accessToken: token)
+                }
+                guard navigationPath == sourcePath,
+                      auth.session.flatMap({ TripStore.userID(fromJWT: $0.accessToken) }) == userID else { return }
+                guard store.currentUser.id == userID else {
+                    communityCopyRetry = retry
+                    return
+                }
+                if visible {
+                    createStarterTrip(plan, fromCommunityGuide: guideID)
+                } else {
+                    communityTrips.removeUnavailableGuide(guideID)
+                    onboarding.isPaused = false
+                }
+            } catch {
+                guard navigationPath == sourcePath,
+                      auth.isAuthenticated,
+                      auth.session.flatMap({ TripStore.userID(fromJWT: $0.accessToken) }) == userID else { return }
+                communityCopyRetry = retry
+            }
         }
     }
 
@@ -504,9 +548,7 @@ struct RecScreen: View {
                         destination: destination,
                         isSaved: savedIDs.contains(id),
                         onToggleSave: { requireAccount(.save(destinationID: id)) },
-                        onUseAsPlan: { startDate in
-                            requireAccount(.startItinerary(destinationID: id, startDate: startDate))
-                        }
+                        onUseAsPlan: { requireAccount(.startItinerary($0)) }
                     )
                 }
             }
@@ -516,6 +558,16 @@ struct RecScreen: View {
             .navigationDestination(for: CommunityTripRoute.self) { route in
                 if let guide = communityTrips.guides.first(where: { $0.id == route.guideID }) {
                     communityGuideDetail(guide)
+                } else if isCheckingCommunityGuide {
+                    ProgressView("Checking guide…")
+                        .navigationBarTitleDisplayMode(.inline)
+                } else {
+                    ContentUnavailableView(
+                        "Guide unavailable",
+                        systemImage: "map",
+                        description: Text("Go back to Explore to choose another community guide.")
+                    )
+                    .navigationBarTitleDisplayMode(.inline)
                 }
             }
             .sheet(item: $communityGuideBeingEdited) { guide in
@@ -588,16 +640,26 @@ struct RecScreen: View {
             // gone — so the follow-up push or presentation can't collide with a sheet
             // that is still on screen. This used to be a 0.35s guess at that timing.
             .sheet(isPresented: $showSignIn, onDismiss: {
-                if auth.isAuthenticated, let action = pendingAction {
-                    perform(action)
+                let action = pendingAction
+                pendingAction = nil
+                if auth.isAuthenticated, let action {
+                    perform(action, afterSignIn: true)
                 } else {
                     // Dismissed without signing in: nothing will be replayed, so the
                     // hold placed in `requireAccount` has to come off.
                     onboarding.isPaused = false
                 }
-                pendingAction = nil
             }) {
                 ExploreSignInSheet(action: pendingAction ?? .createItinerary(prefill: nil))
+            }
+            .alert("Couldn’t check this community guide", isPresented: Binding(
+                get: { communityCopyRetry != nil },
+                set: { if !$0 { communityCopyRetry = nil } }
+            ), presenting: communityCopyRetry) { action in
+                Button("Try again") { perform(action, afterSignIn: true) }
+                Button("Cancel", role: .cancel) { onboarding.isPaused = false }
+            } message: { _ in
+                Text("Check your connection and try again. Your itinerary hasn’t been created yet.")
             }
             // Close the sheet the moment they're signed in, so a sign-in detour doesn't
             // cost them the tap that triggered it. `pendingAction` is deliberately left
@@ -635,37 +697,22 @@ struct RecScreen: View {
         }
     }
 
-    @ViewBuilder
     private func communityGuideDetail(_ guide: CommunityTripGuide) -> some View {
-        if auth.isAuthenticated && guide.authorID == store.currentUser.id {
-            DestinationDetailView(
-                destination: guide.destination,
-                isSaved: false,
-                onToggleSave: {},
-                onUseAsPlan: { startDate in
-                    requireAccount(.startCommunityItinerary(guideID: guide.id, startDate: startDate))
-                },
-                showsSaveAction: false,
-                onEdit: { communityGuideBeingEdited = guide },
-                onDelete: {
-                    try await communityTrips.delete(guide.id, using: store)
-                    if !navigationPath.isEmpty { navigationPath.removeLast() }
-                }
-            )
-        } else {
-            DestinationDetailView(
-                destination: guide.destination,
-                isSaved: false,
-                onToggleSave: {},
-                onUseAsPlan: { startDate in
-                    requireAccount(.startCommunityItinerary(guideID: guide.id, startDate: startDate))
-                },
-                showsSaveAction: false,
-                onReport: {
-                    requireAccount(.reportCommunityGuide(guideID: guide.id))
-                }
-            )
-        }
+        let isAuthor = auth.isAuthenticated && guide.authorID == store.currentUser.id
+        return DestinationDetailView(
+            destination: guide.destination,
+            isSaved: false,
+            onToggleSave: {},
+            onUseAsPlan: { requireAccount(.startCommunityItinerary(guideID: guide.id, plan: $0)) },
+            isCheckingStarterPlan: isCheckingCommunityGuide,
+            showsSaveAction: false,
+            onReport: isAuthor ? nil : { requireAccount(.reportCommunityGuide(guideID: guide.id)) },
+            onEdit: isAuthor ? { communityGuideBeingEdited = guide } : nil,
+            onDelete: isAuthor ? {
+                try await communityTrips.delete(guide.id, using: store)
+                if !navigationPath.isEmpty { navigationPath.removeLast() }
+            } : nil
+        )
     }
 
     @ViewBuilder

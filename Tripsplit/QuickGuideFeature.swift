@@ -83,36 +83,36 @@ struct QuickGuideView: View {
             switch topic {
             case .trips:
                 Section("Start a trip") {
-                    Text("Create a trip with a name and currency. Dates, a budget, and a photo can be added later.")
+                    Text("Pick a name and currency to start. You can add dates, a personal budget, and a cover photo anytime.")
                     if canCreateTrip { action("Create a trip", .createTrip) }
                 }
                 Section("Bring your tripmates") {
-                    Text("Open Members & invitations in your trip to invite people to their accounts. Adding a name alone creates a participant for splitting; it does not send an invitation.")
+                    Text("Add names right away to split bills on your phone, or open Members & invitations to share an invite link so friends can join from their own accounts.")
                     if hasTrip { action("Open members & invitations", .members) }
                 }
                 Section("Join a friend's trip") {
-                    Text("Open the invitation link your friend shared, sign in or create an account, then confirm Join Trip. You will land in that trip.")
+                    Text("Open a friend's invite link, sign in or create an account, and tap Join Trip to sync live expenses and balances.")
                 }
             case .expenses:
                 Section("Who paid?") {
-                    Text("Choose Add expense in your trip. Enter what it was for, the amount, and the person who paid. To share the cost, enable Pay for others and choose the participants.")
+                    Text("Tap Add expense in your trip. Enter the amount, choose who paid the bill, and select Split with group to divide the cost among participants.")
                 }
                 Section("Scan and review") {
-                    Text("Scan a receipt or choose a photo, then review the items, tax, tip, and total. You can use on-device scanning or choose cloud assistance when asked. Correct anything the scan missed.")
+                    Text("Scan a paper receipt or pick a photo to extract every line item, tax, and tip automatically. You can use on-device scanning or cloud assistance when asked, then adjust any item before saving.")
                 }
                 Section("Choose who shares it") {
-                    Text("Split equally, select participants, enter exact amounts or percentages, or assign each receipt item. Check the per-person preview before saving.")
+                    Text("Split equally, pick specific tripmates, enter exact amounts or percentages, or assign receipt items individually. Check the per-person share preview before saving.")
                     if hasTrip { action("Add an expense", .addExpense) }
                     else if canCreateTrip { action("Create a trip first", .createTrip) }
                 }
             case .balances:
                 Section("Read your balance") {
-                    Text("You owe is money you need to repay. You're owed is money others need to repay you. These can both be nonzero, even if your net balance is zero.")
-                    Text("Home totals use your chosen home currency. Each trip keeps its own currency. If rates are unavailable, check that trip's native balance.")
+                    Text("You owe is what you need to pay back. Owed to you is what tripmates need to pay you. Because each trip tracks its own debts, both numbers can be above zero at the same time.")
+                    Text("Your Trips dashboard converts totals into your home currency. Open any trip to view balances in that trip's native currency.")
                 }
                 Section("Record a repayment") {
-                    Text("Open a suggested payment in the trip's balances. Pay your tripmate outside TripSplit, then record the amount and method. TripSplit records payments; it does not transfer money.")
-                    Text("Recorded payments are pending until confirmed. Only confirmed payments reduce the remaining debt. Check the payment history if the balance has not changed.")
+                    Text("Tap a suggested transfer in Balances, pay your friend outside TripSplit, and record the amount and method. TripSplit tracks repayments; it does not transfer money.")
+                    Text("Recorded payments stay pending until the recipient taps Confirm paid. Only confirmed payments reduce the remaining balance.")
                     if hasTrip { action("View balances", .balances) }
                 }
             }
@@ -237,12 +237,21 @@ struct FirstTripChecklist: View {
         _visible = AppStorage(wrappedValue: false, Self.key(userID: userID, tripID: trip.id))
     }
 
+    private var completedSteps: Int {
+        (trip.members.count > 1 ? 1 : 0) + (trip.expenses.isEmpty ? 0 : 1)
+    }
+
     var body: some View {
         if visible {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Your first shared expense")
-                        .font(.app(.headline)).accessibilityAddTraits(.isHeader)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Quick setup")
+                            .font(.app(.headline)).accessibilityAddTraits(.isHeader)
+                        Text("\(completedSteps) of 3 steps complete")
+                            .font(Theme.Typography.metadata)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
                     Spacer()
                     Button { visible = false } label: {
                         Image(systemName: "xmark").frame(width: 44, height: 44)
@@ -250,26 +259,58 @@ struct FirstTripChecklist: View {
                     .accessibilityLabel("Dismiss setup checklist")
                 }
                 Button(action: onMembers) {
-                    Label(trip.members.count > 1 ? "Tripmates added — manage invitations" : "Add or invite tripmates",
-                          systemImage: trip.members.count > 1 ? "checkmark.circle" : "person.badge.plus")
-                }.frame(minHeight: 44)
+                    checklistBentoTile(
+                        done: trip.members.count > 1,
+                        title: trip.members.count > 1 ? "Tripmates added — send invite link" : "Add or invite tripmates",
+                        icon: trip.members.count > 1 ? "checkmark.circle.fill" : "person.badge.plus"
+                    )
+                }
+                .buttonStyle(.plain)
                 Button(action: onExpense) {
-                    Label(trip.expenses.isEmpty ? "Add your first expense" : "Expense saved — add another",
-                          systemImage: trip.expenses.isEmpty ? "plus.circle" : "checkmark.circle")
-                }.frame(minHeight: 44)
+                    checklistBentoTile(
+                        done: !trip.expenses.isEmpty,
+                        title: trip.expenses.isEmpty ? "Add your first expense" : "Expense saved — add another",
+                        icon: trip.expenses.isEmpty ? "plus.circle.fill" : "checkmark.circle.fill"
+                    )
+                }
+                .buttonStyle(.plain)
                 if !trip.expenses.isEmpty {
                     Button {
                         visible = false
                         onBalances()
-                    } label: { Label("See who owes what", systemImage: "arrow.left.arrow.right") }
-                        .frame(minHeight: 44)
+                    } label: {
+                        checklistBentoTile(
+                            done: false,
+                            title: "See who owes what",
+                            icon: "arrow.left.arrow.right.circle.fill"
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .font(.app(.subheadline))
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
-            .background(Theme.surface, in: .rect(cornerRadius: 16))
+            .homePanel(cornerRadius: Theme.cardRadius)
             .accessibilityIdentifier("first-expense-checklist")
         }
+    }
+
+    private func checklistBentoTile(done: Bool, title: LocalizedStringKey, icon: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(done ? Theme.positive : Theme.accent)
+            Text(title)
+                .font(Theme.Typography.rowTitle)
+                .foregroundStyle(Theme.ink)
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.app(.caption2, .bold))
+                .foregroundStyle(Theme.textSecondary)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(done ? Theme.positive.opacity(0.1) : Theme.fieldBackground, in: .rect(cornerRadius: 12))
+        .contentShape(.rect)
     }
 }

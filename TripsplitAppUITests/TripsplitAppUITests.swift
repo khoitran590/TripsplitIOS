@@ -177,6 +177,86 @@ final class TripsplitAppUITests: XCTestCase {
         captureDesignScreen("Explore-community-guide")
     }
 
+    func testCommunityCopyPreviewsDatesAndCreatesOnlyOneTrip() throws {
+        openCommunityStartingPlan()
+        let reviewBar = app.navigationBars["Review starting plan"]
+        XCTAssertTrue(reviewBar.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["starter-plan-budget"].value as? String, "1,350")
+        XCTAssertTrue(app.staticTexts["Alfama at sunrise"].exists)
+        XCTAssertTrue(app.staticTexts["O Trevo"].exists)
+        reviewBar.buttons["Cancel"].tap()
+        XCTAssertTrue(app.navigationBars["Lisbon"].waitForExistence(timeout: 5))
+
+        app.buttons["Use as my starting plan"].tap()
+        let dateToggle = app.switches["Set a start date"]
+        XCTAssertTrue(dateToggle.waitForExistence(timeout: 5))
+        dateToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+        XCTAssertEqual(dateToggle.value as? String, "1")
+        let startDate = app.descendants(matching: .any).matching(identifier: "starter-plan-start-date").firstMatch
+        XCTAssertTrue(startDate.waitForExistence(timeout: 5))
+        captureDesignScreen("Community-starting-plan")
+
+        app.buttons["Create my itinerary"].doubleTap()
+        let itineraryBar = app.navigationBars["Lisbon Like a Local"]
+        XCTAssertTrue(itineraryBar.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "$1,350.00")).firstMatch.exists)
+        let firstDay = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Day 1, ")).firstMatch
+        XCTAssertTrue(firstDay.waitForExistence(timeout: 5))
+        XCTAssertEqual(firstDay.value as? String, "2 stops")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Day 4, ")).firstMatch.exists)
+        itineraryBar.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["Lisbon"].waitForExistence(timeout: 5))
+        app.navigationBars["Lisbon"].buttons.element(boundBy: 0).tap()
+        app.buttons["Trips"].tap()
+        XCTAssertTrue(app.navigationBars["Your trips"].waitForExistence(timeout: 5))
+        let tripCards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "trip-card-"))
+        XCTAssertTrue(tripCards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(tripCards.count, 1)
+    }
+
+    func testCommunityCopyCanEditBudgetAndCreateWithoutDatesAtLargeTextSize() throws {
+        openCommunityStartingPlan(extraArguments: [
+            "-appearancePreference", "dark",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        let budget = app.textFields["starter-plan-budget"]
+        XCTAssertTrue(budget.waitForExistence(timeout: 5))
+        captureDesignScreen("Community-starting-plan-dark-large-text")
+        budget.tap()
+        let original = try XCTUnwrap(budget.value as? String)
+        budget.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: original.count))
+        budget.typeText("980.75")
+        XCTAssertEqual(budget.value as? String, "980.75")
+        app.buttons["Done"].tap()
+
+        app.buttons["Create my itinerary"].tap()
+        XCTAssertTrue(app.navigationBars["Lisbon Like a Local"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "$980.75")).firstMatch.exists)
+        XCTAssertTrue(app.buttons["Day 1"].exists)
+    }
+
+    private func openCommunityStartingPlan(extraArguments: [String] = ["-appearancePreference", "light"]) {
+        app.launchArguments = [
+            "-app-store-demo", "-ui-test-skip-onboarding", "-ui-test-empty-trips",
+            "-AppleLocale", "en_US",
+        ] + extraArguments
+        app.launch()
+        let guide = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Lisbon Like a Local")).firstMatch
+        let window = app.windows.firstMatch
+        let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.77))
+        let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        for _ in 0..<12 {
+            if guide.exists, guide.isHittable, guide.frame.midY < window.frame.maxY - 120 { break }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.1)
+        }
+        XCTAssertTrue(guide.isHittable)
+        guide.tap()
+        XCTAssertTrue(app.navigationBars["Lisbon"].waitForExistence(timeout: 5))
+        let useAsPlan = app.buttons["Use as my starting plan"]
+        XCTAssertTrue(useAsPlan.waitForExistence(timeout: 5))
+        tapAfterScrolling(useAsPlan)
+    }
+
     func testSettingsRowsExposeLabelsValuesAndSelection() throws {
         openDemoSettings()
 

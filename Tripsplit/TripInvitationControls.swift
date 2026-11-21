@@ -50,7 +50,7 @@ final class TripInvitationState {
         do {
             try await send(submittedEmail)
             email = ""
-            feedback = .success(String(localized: "Invitation pending. Membership starts only after the recipient accepts."))
+            feedback = .success(String(localized: "Invite sent! They'll sync with this trip as soon as they accept."))
             return true
         } catch {
             feedback = .failure((error as? AuthError)?.message ?? error.localizedDescription)
@@ -91,7 +91,7 @@ struct TripInvitationControls: View {
     var body: some View {
         VStack(spacing: Theme.Space.content) {
             HStack(spacing: Theme.Space.compact) {
-                TextField("Add manual member", text: $state.manualMemberName)
+                TextField("Add name-only guest", text: $state.manualMemberName)
                     .font(Theme.Typography.secondary)
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .fieldFill()

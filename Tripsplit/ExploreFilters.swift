@@ -158,9 +158,9 @@ enum ExploreGatedAction: Equatable {
     /// `prefill` seeds the builder's name/location — set when the flow is reached from
     /// a search that matched no curated guide.
     case createItinerary(prefill: String?)
-    case startItinerary(destinationID: String, startDate: Date?)
+    case startItinerary(StarterItineraryPlan)
     case submitCommunityGuide
-    case startCommunityItinerary(guideID: UUID, startDate: Date?)
+    case startCommunityItinerary(guideID: UUID, plan: StarterItineraryPlan)
     case reportCommunityGuide(guideID: UUID)
 
     var title: LocalizedStringKey {

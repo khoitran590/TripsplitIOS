@@ -146,7 +146,8 @@ extension CommunityTripGuide {
             customBookFirst: bookFirst,
             customLatitude: latitude,
             customLongitude: longitude,
-            coverImagePath: coverImagePath
+            coverImagePath: coverImagePath,
+            exactBudgetUSD: budgetUSD
         )
     }
 
@@ -201,6 +202,13 @@ actor CommunityTripsRepository {
         let path = "/rest/v1/community_trip_guides?select=\(columns)&order=created_at.desc&limit=\(safeLimit)"
         let data = try await send("GET", path, accessToken: accessToken)
         return try decoder.decode([CommunityTripGuide].self, from: data)
+    }
+
+    func isVisible(guideID: UUID, accessToken: String) async throws -> Bool {
+        struct GuideReference: Decodable { let id: UUID }
+        let path = "/rest/v1/community_trip_guides?select=id&id=eq.\(guideID.uuidString.lowercased())"
+        let data = try await send("GET", path, accessToken: accessToken)
+        return try decoder.decode([GuideReference].self, from: data).contains { $0.id == guideID }
     }
 
     func insert(_ draft: CommunityTripDraft, authorID: UUID, accessToken: String) async throws -> CommunityTripGuide {
@@ -424,6 +432,10 @@ final class CommunityTripsModel {
 
     private(set) var guides: [CommunityTripGuide] = []
     private(set) var loadState: LoadState = .idle
+
+    func removeUnavailableGuide(_ guideID: UUID) {
+        guides.removeAll { $0.id == guideID }
+    }
 
     func load(using store: TripStore) async {
         if AppStoreDemoData.isEnabled {

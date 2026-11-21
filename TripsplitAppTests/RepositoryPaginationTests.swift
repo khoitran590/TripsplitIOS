@@ -59,6 +59,25 @@ final class RepositoryPaginationTests: XCTestCase {
 
     private func json(_ object: Any) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
 
+    func testCommunityCopyChecksVisibilityByIDWithSignedInAccount() async throws {
+        let guideID = UUID()
+        let fixture = try HTTPFixture([json([["id": guideID.uuidString]]), json([])])
+        let (session, id) = session(fixture)
+        defer { session.invalidateAndCancel(); FixtureProtocol.registry.set(nil, id: id) }
+        let repository = CommunityTripsRepository(session: session)
+        let auth = try token(UUID())
+
+        let visible = try await repository.isVisible(guideID: guideID, accessToken: auth)
+        let removed = try await repository.isVisible(guideID: guideID, accessToken: auth)
+        XCTAssertTrue(visible)
+        XCTAssertFalse(removed)
+        XCTAssertEqual(fixture.received.count, 2)
+        for request in fixture.received {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(auth)")
+            XCTAssertEqual(request.url?.query, "select=id&id=eq.\(guideID.uuidString.lowercased())")
+        }
+    }
+
     func testSummaryRefreshReusesOnlyUnchangedServerDocuments() async throws {
         let person = Person(name: "Test", color: .blue)
         let trip = Trip(name: "Cached", currencyCode: "USD", creatorID: person.id, members: [person], budgets: [:])

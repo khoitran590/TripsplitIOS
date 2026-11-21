@@ -29,6 +29,35 @@ struct Destination: Identifiable {
     /// Storage path of a community author's cover photo. Bundled guides use their
     /// asset-catalog photo instead.
     var coverImagePath: String? = nil
+    /// Community guides have a numeric budget alongside their abbreviated price.
+    var exactBudgetUSD: Double? = nil
+}
+
+struct StarterItineraryPlan: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let location: String
+    var startDate: Date?
+    var itinerary: Itinerary
+
+    func date(forDay index: Int) -> Date? {
+        startDate.flatMap { Calendar.current.date(byAdding: .day, value: index, to: $0) }
+    }
+
+    func trip(creator: Person) -> Trip {
+        Trip(
+            id: id,
+            name: title,
+            currencyCode: "USD",
+            creatorID: creator.id,
+            members: [creator],
+            budgets: [creator.id: itinerary.totalBudget],
+            location: location,
+            startDate: startDate,
+            endDate: date(forDay: itinerary.days.count - 1),
+            itinerary: itinerary
+        )
+    }
 }
 
 struct TravelPlanItem: Identifiable {
@@ -1153,8 +1182,9 @@ extension Destination {
         tags.filter { Int($0.split(separator: " ").first ?? "") == nil }
     }
 
-    /// Numeric total budget, parsed from `price` ("$2.5k" → 2500).
+    /// Bundled guides store their total as a price string ("$2.5k" → 2500).
     var budgetValue: Double {
+        if let exactBudgetUSD { return exactBudgetUSD }
         let trimmed = price.trimmingCharacters(in: CharacterSet(charactersIn: "$"))
         if trimmed.hasSuffix("k"), let value = Double(trimmed.dropLast()) { return value * 1000 }
         return Double(trimmed) ?? 0
@@ -1233,18 +1263,12 @@ extension Destination {
         }
     }
 
-    /// A ready-to-edit trip seeded from this curated plan, for users who'd rather
-    /// start from a template than a blank itinerary: the curated budget becomes the
-    /// itinerary budget, and the curated places/restaurants are spread round-robin
-    /// across the trip's days (each day tends to get a sight and a meal). The selected
-    /// stops are budget- and pace-aware; the remaining editorial options stay in the
-    /// guide for browsing but are not forced into the user's plan. Everything
-    /// is a normal `ItineraryStop` afterwards — rename, retime, or delete freely.
-    ///
-    /// `startDate` is optional because a curated guide is just as usable as an undated
-    /// wish-list. When it is supplied the end date follows from the guide's own length,
-    /// so the copied plan lands on a real calendar instead of a set of unanchored days.
     func starterTrip(creator me: Person, startDate: Date? = nil) -> Trip {
+        starterPlan(startDate: startDate).trip(creator: me)
+    }
+
+    /// Prepare the exact days and stops shown in preview and saved after confirmation.
+    func starterPlan(startDate: Date? = nil) -> StarterItineraryPlan {
         let dayCount = min(max(days, 1), 30)
         var itineraryDays = (0..<dayCount).map { _ in ItineraryDay() }
         for (index, place) in recommendedPlaces.enumerated() {
@@ -1288,18 +1312,10 @@ extension Destination {
             )
         }
         let budget = SplitEngine.roundToTwo(budgetValue)
-        let endDate = startDate.flatMap {
-            Calendar.current.date(byAdding: .day, value: dayCount - 1, to: $0)
-        }
-        return Trip(
-            name: title,
-            currencyCode: "USD",
-            creatorID: me.id,
-            members: [me],
-            budgets: [me.id: budget],
+        return StarterItineraryPlan(
+            title: title,
             location: "\(city), \(country)",
             startDate: startDate,
-            endDate: endDate,
             itinerary: Itinerary(totalBudget: budget, days: itineraryDays)
         )
     }

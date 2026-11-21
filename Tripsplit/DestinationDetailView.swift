@@ -132,17 +132,155 @@ private struct DestinationStopsMap: View {
     }
 }
 
-/// TripAdvisor-style destination page with Overview / Things to do / Restaurants tabs.
+private struct StarterItineraryPreview: View {
+    let plan: StarterItineraryPlan
+    let onConfirm: (StarterItineraryPlan) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @FocusState private var isEditingBudget: Bool
+    @State private var budgetText: String?
+    @State private var hasStartDate = false
+    @State private var startDate = Date()
+
+    private var budgetFormat: FloatingPointFormatStyle<Double> {
+        .number.precision(.fractionLength(0...2)).locale(locale)
+    }
+
+    private var budget: Double? {
+        guard let budgetText else { return plan.itinerary.totalBudget }
+        let parser = FloatingPointParseStrategy(format: budgetFormat, lenient: false)
+        guard let amount = try? parser.parse(budgetText), (0...1_000_000).contains(amount) else { return nil }
+        return SplitEngine.roundToTwo(amount)
+    }
+
+    private var datedPlan: StarterItineraryPlan {
+        var result = plan
+        result.startDate = hasStartDate ? startDate : nil
+        return result
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    Text(verbatim: plan.title)
+                        .font(Theme.Typography.pageTitle)
+                        .accessibilityAddTraits(.isHeader)
+
+                    budgetField
+                    Divider()
+                    Toggle("Set a start date", isOn: $hasStartDate)
+                        .tint(Theme.accent)
+                    if hasStartDate {
+                        DatePicker("Start date", selection: $startDate, displayedComponents: .date)
+                            .accessibilityIdentifier("starter-plan-start-date")
+                    }
+                    Divider()
+                    Text("Itinerary preview")
+                        .font(Theme.Typography.sectionTitle)
+                        .accessibilityAddTraits(.isHeader)
+
+                    let preview = datedPlan
+                    ForEach(Array(preview.itinerary.days.enumerated()), id: \.element.id) { index, day in
+                        dayPreview(day, index: index, date: preview.date(forDay: index))
+                    }
+                }
+                .padding(20)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background { AppBackground() }
+            .navigationTitle("Review starting plan")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { isEditingBudget = false }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button("Create my itinerary") {
+                    guard let budget else { return }
+                    var confirmed = datedPlan
+                    confirmed.itinerary.totalBudget = budget
+                    onConfirm(confirmed)
+                }
+                .buttonStyle(AppActionStyle())
+                .disabled(budget == nil)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .background(.regularMaterial)
+            }
+        }
+    }
+
+    private var budgetField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Estimated trip budget (USD)")
+                .font(Theme.Typography.rowTitle)
+                .accessibilityHidden(true)
+            TextField("Estimated trip budget (USD)", text: Binding(
+                get: { budgetText ?? plan.itinerary.totalBudget.formatted(budgetFormat) },
+                set: { budgetText = $0 }
+            ))
+            .font(.app(.body, .semibold))
+            .keyboardType(.decimalPad)
+            .focused($isEditingBudget)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("Estimated trip budget (USD)")
+            .accessibilityIdentifier("starter-plan-budget")
+
+            if budget == nil {
+                Text("Enter an amount from 0 to 1,000,000 USD.")
+                    .font(Theme.Typography.metadata)
+                    .foregroundStyle(Theme.negative)
+            }
+        }
+    }
+
+    private func dayPreview(_ day: ItineraryDay, index: Int, date: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Day \(index + 1)")
+                    .font(Theme.Typography.rowTitle)
+                if let date {
+                    Text(date, format: .dateTime.weekday(.wide).month(.abbreviated).day())
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("starter-plan-day-\(index + 1)")
+
+            if day.stops.isEmpty {
+                Text("Nothing planned")
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                ForEach(day.sortedStops) { stop in
+                    Text(verbatim: stop.name)
+                        .font(Theme.Typography.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 4)
+    }
+}
+
+/// Destination page with Overview / Things to do / Restaurants tabs.
 struct DestinationDetailView: View {
     @Environment(ExploreMapModel.self) private var mapModel
 
     let destination: Destination
     let isSaved: Bool
     let onToggleSave: () -> Void
-    /// Creates an editable itinerary seeded from this curated trip and navigates to
-    /// it, so users don't have to start planning from scratch. The date is optional —
-    /// an undated copy is still a perfectly good wish-list.
-    var onUseAsPlan: (Date?) -> Void = { _ in }
+    var onUseAsPlan: (StarterItineraryPlan) -> Void = { _ in }
+    var isCheckingStarterPlan = false
     /// Community guides are public rather than profile bookmarks, so their detail
     /// page swaps the editorial save control for reporting or owner management.
     var showsSaveAction = true
@@ -150,9 +288,8 @@ struct DestinationDetailView: View {
     var onEdit: (() -> Void)? = nil
     var onDelete: (() async throws -> Void)? = nil
 
-    @State private var showUseAsPlanConfirm = false
-    @State private var hasStartDate = false
-    @State private var startDate = Date()
+    @State private var starterPlanPreview: StarterItineraryPlan?
+    @State private var confirmedStarterPlan: StarterItineraryPlan?
     @State private var showDeleteConfirmation = false
     @State private var isDeleting = false
     @State private var managementError: String?
@@ -239,6 +376,19 @@ struct DestinationDetailView: View {
         }
         .safeAreaInset(edge: .bottom) {
             detailActionBar
+        }
+        .sheet(item: $starterPlanPreview, onDismiss: {
+            // Finish the preview dismissal before navigating or opening sign-in.
+            guard let plan = confirmedStarterPlan else { return }
+            confirmedStarterPlan = nil
+            onUseAsPlan(plan)
+        }) { plan in
+            StarterItineraryPreview(plan: plan) { confirmedPlan in
+                guard confirmedStarterPlan == nil else { return }
+                confirmedStarterPlan = confirmedPlan
+                starterPlanPreview = nil
+            }
+            .presentationDragIndicator(.visible)
         }
         .confirmationDialog(
             "Delete this community guide?",
@@ -400,82 +550,23 @@ struct DestinationDetailView: View {
     /// itinerary instead of starting from a blank plan.
     private var useAsPlanButton: some View {
         Button {
-            showUseAsPlanConfirm = true
+            starterPlanPreview = destination.starterPlan()
         } label: {
-            Label("Use as my starting plan", systemImage: "wand.and.stars")
-                .font(Theme.Typography.sectionTitle)
-                .foregroundStyle(Theme.onAccent)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
+            Group {
+                if isCheckingStarterPlan {
+                    Text("Checking guide…")
+                } else {
+                    Label("Use as my starting plan", systemImage: "wand.and.stars")
+                }
+            }
+            .font(Theme.Typography.sectionTitle)
+            .foregroundStyle(Theme.onAccent)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
         }
         .buttonStyle(.plain)
         .actionFill(tint: Theme.accent)
-        // A sheet rather than a confirmation dialog: dialogs can't host a date picker,
-        // and the copied plan used to land with no dates at all — a set of unanchored
-        // days the user then had to date by hand in the planner.
-        .sheet(isPresented: $showUseAsPlanConfirm) {
-            useAsPlanSheet
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-    }
-
-    /// Scrolling body plus a pinned action button, mirroring `CreateItineraryView` —
-    /// the content grows when the date picker appears and again under Dynamic Type, so
-    /// a fixed-height layout would clip it.
-    private var useAsPlanSheet: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("\(destination.days)-day plan · \(destination.price) budget. Edit after adding.")
-                        .font(Theme.Typography.secondary)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Toggle("Set a start date", isOn: $hasStartDate.animation(.snappy))
-                        .font(.app(.subheadline, .medium))
-                        .tint(Theme.accent)
-
-                    if hasStartDate {
-                        DatePicker("Starts", selection: $startDate, displayedComponents: .date)
-                            .font(Theme.Typography.secondary)
-                        Label(
-                            "Your \(destination.days) days will be scheduled from here.",
-                            systemImage: "calendar"
-                        )
-                        .font(Theme.Typography.metadata)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
-            }
-            .background { AppBackground() }
-            .navigationTitle("Start from \(destination.city)")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showUseAsPlanConfirm = false }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                Button {
-                    showUseAsPlanConfirm = false
-                    onUseAsPlan(hasStartDate ? startDate : nil)
-                } label: {
-                    Label("Create my itinerary", systemImage: "wand.and.stars")
-                        .font(Theme.Typography.sectionTitle)
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 15)
-                }
-                .buttonStyle(.plain)
-                .actionFill(tint: Theme.accent)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
-            }
-        }
+        .disabled(isCheckingStarterPlan || confirmedStarterPlan != nil)
     }
 
     /// Keep the conversion action reachable from every detail tab, with Map as a

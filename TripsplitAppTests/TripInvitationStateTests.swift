@@ -11,7 +11,7 @@ final class TripInvitationStateTests: XCTestCase {
             XCTAssertTrue(state.isBusy)
         }
         XCTAssertTrue(sent)
-        XCTAssertEqual(state.feedback, .success(String(localized: "Invitation pending. Membership starts only after the recipient accepts.")))
+        XCTAssertEqual(state.feedback, .success(String(localized: "Invite sent! They'll sync with this trip as soon as they accept.")))
         XCTAssertTrue(state.email.isEmpty)
         XCTAssertFalse(state.isBusy)
 

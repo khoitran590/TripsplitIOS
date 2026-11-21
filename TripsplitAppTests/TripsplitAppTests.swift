@@ -201,8 +201,32 @@ final class TripsplitAppTests: XCTestCase {
         XCTAssertEqual(destination.places.map(\.id), guide.places.map(\.id))
         XCTAssertEqual(destination.restaurants.map(\.id), guide.restaurants.map(\.id))
         XCTAssertEqual(trip.name, guide.title)
+        XCTAssertEqual(trip.itinerary?.totalBudget, guide.budgetUSD)
+        XCTAssertEqual(trip.budgets[alice.id], guide.budgetUSD)
         XCTAssertEqual(trip.itinerary?.days.count, guide.days)
         XCTAssertFalse(trip.itinerary?.days.flatMap(\.stops).isEmpty ?? true)
+    }
+
+    func testCommunityCopyKeepsReviewedStopsDatesAndExactBudget() throws {
+        var guide = CommunityTripGuide.preview
+        guide.budgetUSD = 1_350.25
+        var plan = guide.destination.starterPlan()
+        let undated = plan.trip(creator: alice)
+        XCTAssertNil(undated.startDate)
+        XCTAssertNil(undated.endDate)
+        XCTAssertEqual(undated.itinerary?.totalBudget, 1_350.25)
+
+        let startDate = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2027, month: 3, day: 13)))
+        plan.startDate = startDate
+        plan.itinerary.totalBudget = 980.75
+        let trip = plan.trip(creator: bob)
+        XCTAssertEqual(trip.id, plan.id)
+        XCTAssertEqual(trip.creatorID, bob.id)
+        XCTAssertEqual(trip.members.map(\.id), [bob.id])
+        XCTAssertEqual(trip.itinerary, plan.itinerary)
+        XCTAssertEqual(trip.budgets, [bob.id: 980.75])
+        XCTAssertEqual(trip.startDate, startDate)
+        XCTAssertEqual(trip.endDate, Calendar.current.date(byAdding: .day, value: 3, to: startDate))
     }
 
     func testCommunityAutocompletePlaceMetadataReachesStarterItinerary() {

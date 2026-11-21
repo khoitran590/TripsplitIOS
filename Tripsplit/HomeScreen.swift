@@ -10,7 +10,9 @@ struct HomeScreen: View {
     @Environment(OnboardingCoordinator.self) private var onboarding
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var showQuickGuide = false
+    @State private var showPractice = false
     @State private var showAddTrip = false
     @State private var showSignInAlert = false
     @State private var resumeAddTripAfterSignIn = false
@@ -27,6 +29,7 @@ struct HomeScreen: View {
     @State private var tripToDelete: Trip?
     @State private var showArchivedTrips = false
     @State private var expandedTripIDs: Set<Trip.ID> = []
+    @State private var didSeedExpandedTrip = false
     @State private var isSelectingTransactions = false
     @State private var selectedTransactionIDs: Set<Transaction.ID> = []
     @State private var transactionsPendingDelete: [Transaction]?
@@ -92,6 +95,9 @@ struct HomeScreen: View {
             }
         }
         .quickGuide(isPresented: $showQuickGuide)
+        .sheet(isPresented: $showPractice) {
+            PracticeTripView()
+        }
         .sheet(isPresented: $showAddTrip, onDismiss: {
             if let created = createdTrip {
                 createdTrip = nil
@@ -168,14 +174,33 @@ struct HomeScreen: View {
         if resumeAddTripAfterSignIn {
             resumeAddTripAfterSignIn = false
             showAddTrip = true
-        } else if pendingAction != nil, !showAddTrip, !showTripPicker {
-            if store.myTrips.isEmpty { showAddTrip = true }
-            else { onboarding.suspendSetup(); showTripPicker = true }
+        } else if let action = pendingAction, !showAddTrip, !showTripPicker {
+            if store.myTrips.isEmpty {
+                showAddTrip = true
+            } else if store.myTrips.count == 1, let onlyTrip = store.myTrips.first {
+                onboarding.suspendSetup()
+                pendingAction = nil
+                openQuickAction(action, for: onlyTrip)
+            } else {
+                onboarding.suspendSetup()
+                showTripPicker = true
+            }
         }
     }
 
-    /// Starts a quick action by asking which trip to use (or prompting to create one).
-    private func startQuickAction(_ action: QuickAction) {
+    /// Starts a quick action by asking which trip to use (or opening directly when only one active trip exists).
+    private func startQuickAction(_ action: QuickAction, for specificTrip: Trip? = nil) {
+        if let specificTrip {
+            guard auth.isAuthenticated else {
+                pendingAction = action
+                pendingTrip = specificTrip
+                onboarding.isPaused = true
+                showSignInAlert = true
+                return
+            }
+            openQuickAction(action, for: specificTrip)
+            return
+        }
         pendingAction = action
         guard auth.isAuthenticated else {
             onboarding.isPaused = true
@@ -186,7 +211,19 @@ struct HomeScreen: View {
             showAddTrip = true
             return
         }
+        if store.myTrips.count == 1, let onlyTrip = store.myTrips.first {
+            pendingAction = nil
+            openQuickAction(action, for: onlyTrip)
+            return
+        }
         showTripPicker = true
+    }
+
+    private func openQuickAction(_ action: QuickAction, for trip: Trip) {
+        switch action {
+        case .split: splitTrip = trip
+        case .addExpense: expenseTrip = trip
+        }
     }
 
     private func requestAddTrip() {
@@ -258,39 +295,7 @@ struct HomeScreen: View {
                     emptyTripsCard
                 }
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(store.myTrips) { trip in
-                            Button { selectedTrip = trip } label: {
-                                TripRow(trip: trip, currentUserID: store.currentUser.id)
-                                    .frame(width: 300)
-                            }
-                            .buttonStyle(PressableStyle())
-                            .accessibilityIdentifier("trip-card-\(trip.id.uuidString)")
-                            .contentShape(.contextMenuPreview, .rect(cornerRadius: 24))
-                            .contextMenu {
-                                Button {
-                                    withAnimation(.snappy) {
-                                        store.setArchived(true, for: trip.id)
-                                    }
-                                } label: {
-                                    Label("Archive Trip", systemImage: "archivebox")
-                                }
-                                if store.isCreator(of: trip) {
-                                    Button(role: .destructive) {
-                                        tripToDelete = trip
-                                    } label: {
-                                        Label("Delete Trip", systemImage: "trash")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 6)
-                    .scrollTargetLayout()
-                }
-                .scrollTargetBehavior(.viewAligned)
-                .scrollClipDisabled()
+                tripsBentoGrid
             }
 
             if !store.archivedTrips.isEmpty {
@@ -322,9 +327,66 @@ struct HomeScreen: View {
 
     }
 
+    /// Bento Grid layout for active trips:
+    /// - When the count is odd (1, 3, 5…), the primary active trip spans the full width (2×1)
+    ///   and remaining trips pair evenly in 2-column rows so there is never an empty half-row.
+    /// - When the count is even (2, 4…), trips pair into symmetrical 2-column Bento rows
+    ///   (or stack full-width at accessibility text sizes).
+    @ViewBuilder
+    private var tripsBentoGrid: some View {
+        if dynamicTypeSize.isAccessibilitySize || store.myTrips.count == 1 {
+            VStack(spacing: 12) {
+                ForEach(store.myTrips) { trip in
+                    tripBentoCellButton(trip, isCompact: false)
+                }
+            }
+        } else {
+            let hasHero = store.myTrips.count % 2 == 1
+            let heroTrip = hasHero ? (store.recommendedTrip ?? store.myTrips.first) : nil
+            let gridTrips = heroTrip.map { hero in store.myTrips.filter { $0.id != hero.id } } ?? store.myTrips
+            let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+
+            VStack(spacing: 12) {
+                if let heroTrip {
+                    tripBentoCellButton(heroTrip, isCompact: false)
+                }
+                LazyVGrid(columns: columns, spacing: 12) {
+                    ForEach(gridTrips) { trip in
+                        tripBentoCellButton(trip, isCompact: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func tripBentoCellButton(_ trip: Trip, isCompact: Bool) -> some View {
+        Button { selectedTrip = trip } label: {
+            TripRow(trip: trip, currentUserID: store.currentUser.id, isCompact: isCompact)
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityIdentifier("trip-card-\(trip.id.uuidString)")
+        .contentShape(.contextMenuPreview, .rect(cornerRadius: 22))
+        .contextMenu {
+            Button {
+                withAnimation(.snappy) {
+                    store.setArchived(true, for: trip.id)
+                }
+            } label: {
+                Label("Archive Trip", systemImage: "archivebox")
+            }
+            if store.isCreator(of: trip) {
+                Button(role: .destructive) {
+                    tripToDelete = trip
+                } label: {
+                    Label("Delete Trip", systemImage: "trash")
+                }
+            }
+        }
+    }
+
     /// The invitation to start a first trip: a glimpse of what a trip looks like, what
     /// it's for in one line, the three steps it takes, and one filled action. Browsing
-    /// ideas stays available but quiet, so there is a single obvious thing to tap.
+    /// ideas and a practice sandbox stay available below.
     private var emptyTripsCard: some View {
         VStack(spacing: 20) {
             tripPreview
@@ -335,16 +397,16 @@ struct HomeScreen: View {
                 Text("Plan your first trip")
                     .font(.app(.title2, .bold))
                     .foregroundStyle(Theme.ink)
-                Text("Set a budget, add your friends, and split every expense fairly as you go.")
+                Text("Set a budget, invite your crew, and scan receipts or split expenses fairly as you go.")
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(Theme.textSecondary)
                     .multilineTextAlignment(.center)
             }
 
             HStack(alignment: .top, spacing: 8) {
-                firstTripStep("mappin.and.ellipse", "Name it")
-                firstTripStep("person.2.fill", "Add friends")
-                firstTripStep("divide", "Split costs")
+                firstTripStep("mappin.and.ellipse", "Name & currency")
+                firstTripStep("person.2.fill", "Add or invite crew")
+                firstTripStep("doc.text.viewfinder", "Scan bills & split")
             }
 
             VStack(spacing: 4) {
@@ -361,6 +423,17 @@ struct HomeScreen: View {
                     Label("Browse trip ideas", systemImage: "sparkles")
                         .font(Theme.Typography.rowTitle)
                         .foregroundStyle(Theme.accent)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(PressableStyle())
+
+                Button {
+                    showPractice = true
+                } label: {
+                    Label("Try a practice trip", systemImage: "doc.viewfinder")
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(.rect)
                 }
@@ -628,6 +701,18 @@ struct HomeScreen: View {
                 }
             }
         }
+        .onAppear {
+            if !didSeedExpandedTrip, let newestID = groups.first?.id {
+                didSeedExpandedTrip = true
+                expandedTripIDs.insert(newestID)
+            }
+        }
+        .onChange(of: groups.first?.id) { _, newestID in
+            if !didSeedExpandedTrip, let newestID {
+                didSeedExpandedTrip = true
+                expandedTripIDs.insert(newestID)
+            }
+        }
         // Bounds the chapter itself; the trip groups inside carry hairlines.
 
         .confirmationDialog(
@@ -817,8 +902,7 @@ struct BalanceCard: View {
     var body: some View {
         Group {
             if !store.myTrips.isEmpty {
-                budgetFace
-                    .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
+                bentoTopRow
             }
         }
         .sheet(isPresented: $showConverter) {
@@ -860,9 +944,14 @@ struct BalanceCard: View {
         }
     }
 
-    private var budgetFace: some View {
-        // One pass over the trips for all four figures (see `TripStore.homeTotals`).
+    @ViewBuilder
+    private var bentoTopRow: some View {
         let totals = store.homeTotals(in: displayCurrency)
+        budgetFace(totals: totals)
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+    }
+
+    private func budgetFace(totals: TripStore.HomeTotals) -> some View {
         let hasBudget = totals.budgetedTripCount > 0
         let hasConvertedBudget = totals.budget > 0
         let fraction = hasConvertedBudget ? totals.spent / totals.budget : 0
@@ -1249,9 +1338,10 @@ struct BalanceCard: View {
             Text("How your budget adds up")
                 .font(.app(.subheadline, .bold))
             if budgetedTrips > 0 {
-                Text("This total is the sum of the budgets you set in each trip, converted to your home currency (\(displayCurrency)). Right now \(budgetedTrips) of your \(totalTrips) trips have a budget set — trips without one add nothing.")
+                Text("• Converted to \(displayCurrency): Combines personal budgets from \(budgetedTrips) of \(totalTrips) trips using live exchange rates.")
+                Text("• Unbudgeted trips: Trips without a personal budget track spending separately until you set a limit.")
             } else {
-                Text("There is no total budget because you haven't set one in any trip yet. Set a budget inside a trip and it will be added here in your home currency (\(displayCurrency)).")
+                Text("Set a personal budget inside any trip and it will be combined here in your home currency (\(displayCurrency)).")
             }
         }
         .font(.app(.footnote))
@@ -1386,10 +1476,9 @@ private struct BudgetByTripSheet: View {
 struct TripRow: View {
     let trip: Trip
     let currentUserID: Person.ID
+    var isCompact: Bool = false
 
-    // Budget health (per the signed-in user's own budget on this trip). Computed once at
-    // init: `spent(for:)` walks every expense, and the card reads these values from half a
-    // dozen subviews, so recomputing per access made each card render O(subviews × expenses).
+    // Budget health and net balance (per the signed-in user on this trip), computed once at init.
     private let budget: Double
     private let spent: Double
     private let remaining: Double
@@ -1397,12 +1486,16 @@ struct TripRow: View {
     private let percent: Double
     private let isOver: Bool
     private let isNear: Bool
+    private let owedByMe: Double
+    private let owedToMe: Double
 
-    init(trip: Trip, currentUserID: Person.ID) {
+    init(trip: Trip, currentUserID: Person.ID, isCompact: Bool = false) {
         self.trip = trip
         self.currentUserID = currentUserID
+        self.isCompact = isCompact
         let budget = trip.budget(for: currentUserID)
         let spent = trip.spent(for: currentUserID)
+        let owed = trip.remainingOwed(for: currentUserID)
         self.budget = budget
         self.spent = spent
         self.remaining = budget - spent
@@ -1410,6 +1503,8 @@ struct TripRow: View {
         self.percent = budget > 0 ? (spent / budget) * 100 : 0
         self.isOver = budget > 0 && spent > budget
         self.isNear = budget > 0 && spent <= budget && percent >= 80
+        self.owedByMe = owed.by
+        self.owedToMe = owed.to
     }
 
     private var accent: Color {
@@ -1427,33 +1522,36 @@ struct TripRow: View {
         Group {
             photoCard
         }
-        .clipShape(.rect(cornerRadius: 24))
+        .clipShape(.rect(cornerRadius: 22))
         .overlay(
-            RoundedRectangle(cornerRadius: 24)
+            RoundedRectangle(cornerRadius: 22)
                 .strokeBorder(
                     .white.opacity(0.12),
                     lineWidth: 0.5
                 )
         )
-        .shadow(color: .black.opacity(0.18), radius: 10, y: 5)
+        .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
     }
 
-    // MARK: Photo card (card themes)
+    // MARK: Photo card (Bento cells)
 
-    /// The cover is the whole card: location chip and member avatars along the top,
-    /// title, dates, the remaining figure and a hairline meter on a scrim at the foot.
+    /// Clean Bento trip cell:
+    /// - Full-width card (`isCompact == false`): Location pill + avatars at top, title + dates
+    ///   on bottom-left, remaining budget on bottom-right, and a hairline meter bar.
+    /// - Half-width 1×1 cell (`isCompact == true`): Stacks title and budget vertically at the
+    ///   bottom so neither truncates inside a 2-column grid.
     private var photoCard: some View {
         TripCoverView(trip: trip)
-            .frame(height: 220)
+            .frame(height: isCompact ? 152 : 188)
             .frame(maxWidth: .infinity)
             .clipped()
             .overlay {
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.18), location: 0),
-                        .init(color: .clear, location: 0.25),
+                        .init(color: .black.opacity(0.20), location: 0),
+                        .init(color: .clear, location: 0.30),
                         .init(color: .clear, location: 0.42),
-                        .init(color: .black.opacity(0.68), location: 1)
+                        .init(color: .black.opacity(0.76), location: 1)
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
@@ -1461,44 +1559,71 @@ struct TripRow: View {
             .overlay(alignment: .topLeading) {
                 if let location = trip.location, !location.isEmpty {
                     Label(location, systemImage: "mappin.circle.fill")
-                        .font(.app(.caption, .semibold))
+                        .font(.app(.caption2, .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 28)
-                        .background(.white.opacity(0.22), in: .capsule)
-                        .padding(14)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 24)
+                        .background(.black.opacity(0.32), in: .capsule)
+                        .padding(12)
                 }
             }
             .overlay(alignment: .topTrailing) {
-                HStack(spacing: 8) {
-                    if isOver || isNear { healthBadge }
-                    memberStack
+                if !isCompact {
+                    HStack(spacing: 8) {
+                        if isOver || isNear { healthBadge }
+                        memberStack
+                    }
+                    .padding(12)
                 }
-                .padding(14)
             }
-            .overlay(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack(alignment: .bottom, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(trip.name)
-                                .font(.app(.title3, .bold))
-                                .lineLimit(1)
-                            Text(trip.dateRangeText ?? "\(trip.expenses.count) expense\(trip.expenses.count == 1 ? "" : "s")")
-                                .font(Theme.Typography.metadata)
-                                .opacity(0.85)
-                        }
-                        Spacer(minLength: 8)
+            .overlay(alignment: .bottomLeading) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if isCompact {
+                        Text(trip.name)
+                            .font(.app(.subheadline, .bold))
+                            .lineLimit(1)
                         if hasBudget {
-                            VStack(alignment: .trailing, spacing: 1) {
-                                Text(money(abs(remaining), trip.currencyCode))
-                                    .font(.app(.headline, .bold))
-                                    .foregroundStyle(isOver ? Color(hex: 0xFCA5A5) : isNear ? Color(hex: 0xFBBF24) : .white)
+                            Text("\(money(abs(remaining), trip.currencyCode)) \(isOver ? "over" : "left")")
+                                .font(.app(.caption, .semibold))
+                                .foregroundStyle(isOver ? Color(hex: 0xFCA5A5) : isNear ? Color(hex: 0xFBBF24) : .white.opacity(0.9))
+                                .lineLimit(1)
+                        } else {
+                            Text(trip.dateRangeText ?? "\(trip.expenses.count) expense\(trip.expenses.count == 1 ? "" : "s")")
+                                .font(.app(.caption))
+                                .opacity(0.85)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        HStack(alignment: .bottom, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(trip.name)
+                                    .font(.app(.title3, .bold))
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                Text(isOver ? "over" : "left")
-                                    .font(.app(.caption2))
+                                Text(trip.dateRangeText ?? "\(trip.expenses.count) expense\(trip.expenses.count == 1 ? "" : "s")")
+                                    .font(Theme.Typography.metadata)
                                     .opacity(0.85)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            if hasBudget {
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(money(abs(remaining), trip.currencyCode))
+                                        .font(.app(.headline, .bold))
+                                        .foregroundStyle(isOver ? Color(hex: 0xFCA5A5) : isNear ? Color(hex: 0xFBBF24) : .white)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                    Text(isOver ? "over" : "left")
+                                        .font(.app(.caption2))
+                                        .opacity(0.85)
+                                }
+                            } else if let balanceChipText {
+                                Text(balanceChipText)
+                                    .font(.app(.caption2, .bold))
+                                    .foregroundStyle(balanceChipColor)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.black.opacity(0.35), in: .capsule)
                             }
                         }
                     }
@@ -1512,9 +1637,26 @@ struct TripRow: View {
                     }
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 14)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
             }
+    }
+
+    private var balanceChipText: LocalizedStringKey? {
+        if owedToMe > 0.005 {
+            return "+\(money(owedToMe, trip.currencyCode)) owed"
+        } else if owedByMe > 0.005 {
+            return "-\(money(owedByMe, trip.currencyCode)) owe"
+        } else if !trip.expenses.isEmpty {
+            return "Settled"
+        }
+        return nil
+    }
+
+    private var balanceChipColor: Color {
+        if owedToMe > 0.005 { return Color(hex: 0x6EE7B7) }
+        if owedByMe > 0.005 { return Color(hex: 0xFCA5A5) }
+        return .white
     }
 
     /// Up to three member avatars, overlapped, with a "+n" disc for the rest.
