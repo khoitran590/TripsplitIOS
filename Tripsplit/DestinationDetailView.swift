@@ -281,9 +281,7 @@ struct DestinationDetailView: View {
     let onToggleSave: () -> Void
     var onUseAsPlan: (StarterItineraryPlan) -> Void = { _ in }
     var isCheckingStarterPlan = false
-    /// Community guides are public rather than profile bookmarks, so their detail
-    /// page swaps the editorial save control for reporting or owner management.
-    var showsSaveAction = true
+    var onAddToTrip: (() -> Void)? = nil
     var onReport: (() -> Void)? = nil
     var onEdit: (() -> Void)? = nil
     var onDelete: (() async throws -> Void)? = nil
@@ -314,6 +312,12 @@ struct DestinationDetailView: View {
                     .padding(.top, 12)
 
                 VStack(alignment: .leading, spacing: 20) {
+                    if let onAddToTrip {
+                        Button(action: onAddToTrip) {
+                            Label("Add places to a trip", systemImage: "calendar.badge.plus")
+                        }
+                        .buttonStyle(AppActionStyle(primary: false))
+                    }
                     switch tab {
                     case .overview: overviewSection
                     case .thingsToDo: planList(destination.places, isRestaurant: false)
@@ -336,13 +340,12 @@ struct DestinationDetailView: View {
                 }
                 .accessibilityLabel("Share this guide")
 
-                if showsSaveAction {
-                    Button(action: onToggleSave) {
-                        Image(systemName: isSaved ? "heart.fill" : "heart")
-                            .foregroundStyle(isSaved ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
-                    }
-                    .accessibilityLabel(Text(isSaved ? "Remove from saved" : "Save"))
-                } else if onReport != nil || onEdit != nil || onDelete != nil {
+                Button(action: onToggleSave) {
+                    Image(systemName: isSaved ? "heart.fill" : "heart")
+                        .foregroundStyle(isSaved ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
+                }
+                .accessibilityLabel(Text(isSaved ? "Remove from saved" : "Save"))
+                if onReport != nil || onEdit != nil || onDelete != nil {
                     Menu {
                         if let onEdit {
                             Button(action: onEdit) {

@@ -131,7 +131,7 @@ final class PassportStampTests: XCTestCase {
                     ["Redwood National Forest, California", "Ho Chi Minh City, Vietnam", "Tokyo, Japan"]]
         for (index, cover) in ShareCardCover.allCases.enumerated() {
             let card = ProfileShareCard(name: "Jennie Tran", photo: nil,
-                                        places: sets[index].map { VisitedPlace(name: $0, date: dated) },
+                                        places: sets[index % sets.count].map { VisitedPlace(name: $0, date: dated) },
                                         cover: cover, shareURL: URL(string: "tripsplit://profile/test"))
                 .environment(\.colorScheme, .light)
                 .environment(\.locale, Locale(identifier: "en_US"))

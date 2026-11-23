@@ -7,34 +7,45 @@ import MapKit
 // device (`SharedProfileView`), so "Viewing as Friends" shows the real layout rather
 // than a look-alike.
 
-/// The passport cover as the profile's banner — the same themes as the share card.
+/// The passport cover as the profile's banner — carrying the same tactile cover stock,
+/// foil framing, spine crease, and edition motif as the share card.
 struct ProfileCoverBanner: View {
     let cover: ShareCardCover
     var height: CGFloat = 140
 
     var body: some View {
-        LinearGradient(colors: cover.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+        PassportCoverSurface(cover: cover, showsSpineCrease: true)
             .frame(height: height)
+            .overlay {
+                // Inset double-rule foil border reminiscent of stamped leather covers.
+                RoundedRectangle(cornerRadius: max(Theme.cardRadius - 8, 8), style: .continuous)
+                    .strokeBorder(cover.foilGradient.opacity(0.32), lineWidth: 0.9)
+                    .padding(8)
+            }
             .overlay(alignment: .topLeading) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Passport")
-                        .font(.system(size: 11, weight: .bold))
-                        .textCase(.uppercase)
-                        .tracking(3.5)
-                    Text(cover.edition)
-                        .font(.system(size: 9, weight: .semibold))
-                        .textCase(.uppercase)
-                        .tracking(2.5)
-                        .opacity(0.75)
+                HStack(alignment: .center, spacing: 10) {
+                    PassportPinEmblem(foil: cover.foil.opacity(0.95), board: cover.colors[1])
+                        .frame(width: 22, height: 22)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Passport")
+                            .font(.system(size: 11, weight: .bold))
+                            .textCase(.uppercase)
+                            .tracking(3.5)
+                        Text(cover.edition)
+                            .font(.system(size: 9, weight: .semibold))
+                            .textCase(.uppercase)
+                            .tracking(2.2)
+                            .opacity(0.8)
+                    }
+                    .foregroundStyle(cover.foilGradient)
                 }
-                .foregroundStyle(cover.foil)
-                .padding(18)
+                .padding(.leading, 22)
+                .padding(.top, 18)
             }
             .overlay(alignment: .trailing) {
-                Image(systemName: "globe")
-                    .font(.system(size: height * 0.55, weight: .ultraLight))
-                    .foregroundStyle(cover.foil.opacity(0.85))
-                    .padding(.trailing, 26)
+                PassportCoverMotif(cover: cover)
+                    .frame(width: height * 0.62, height: height * 0.62)
+                    .padding(.trailing, 22)
             }
             .clipShape(.rect(cornerRadius: Theme.cardRadius))
             .accessibilityHidden(true)
@@ -52,12 +63,31 @@ struct ProfileHeader: View {
     var birthday: MonthDay? = nil
     /// Makes the avatar a button (with a camera badge) on the owner's own profile.
     var onEditPhoto: (() -> Void)? = nil
+    /// Shows a compact cover button on the top-trailing corner of the banner for the owner.
+    var onEditCover: (() -> Void)? = nil
 
     private let avatarSize: CGFloat = 92
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ProfileCoverBanner(cover: showcase.passportCover)
+                .overlay(alignment: .topTrailing) {
+                    if let onEditCover {
+                        Button(action: onEditCover) {
+                            Label("Cover", systemImage: "paintpalette")
+                                .font(.app(.caption, .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 30)
+                                .background(.black.opacity(0.35), in: .capsule)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(6)
+                        .accessibilityLabel("Change cover")
+                    }
+                }
                 .overlay(alignment: .bottomLeading) {
                     avatar
                         .padding(4)
@@ -655,31 +685,12 @@ struct ProfileShowcaseContent<Actions: View>: View {
                 MutualContextCard(friendName: profile.name, context: mutual)
             }
 
-            let notes = profile.showcase.answeredPrompts
-            if !notes.isEmpty {
-                TravelNotesSection(notes: notes)
-            }
-
             if !profile.visitedPlaces.isEmpty {
                 PlacesShowcaseSection(title: "Where \(profile.name) has been",
                                       places: profile.visitedPlaces,
                                       favorite: profile.showcase.favoritePlace,
                                       memory: profile.showcase.favoriteMemory,
                                       sharedKeys: mutual?.sharedPlaceKeys ?? [])
-            }
-
-            if !profile.showcase.bucketList.isEmpty {
-                BucketListSection(places: profile.showcase.bucketList,
-                                  sharedKeys: mutual?.sharedBucketKeys ?? [])
-            }
-
-            if !profile.showcase.moments.isEmpty {
-                MomentsSection(moments: profile.showcase.moments)
-            }
-
-            let badges = profile.displayedBadges
-            if !badges.isEmpty {
-                BadgesSection(badges: badges)
             }
 
             if !profile.trips.isEmpty {
@@ -696,6 +707,25 @@ struct ProfileShowcaseContent<Actions: View>: View {
                     .padding(.horizontal, -16)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            let notes = profile.showcase.answeredPrompts
+            if !notes.isEmpty {
+                TravelNotesSection(notes: notes)
+            }
+
+            if !profile.showcase.moments.isEmpty {
+                MomentsSection(moments: profile.showcase.moments)
+            }
+
+            if !profile.showcase.bucketList.isEmpty {
+                BucketListSection(places: profile.showcase.bucketList,
+                                  sharedKeys: mutual?.sharedBucketKeys ?? [])
+            }
+
+            let badges = profile.displayedBadges
+            if !badges.isEmpty {
+                BadgesSection(badges: badges)
             }
         }
     }

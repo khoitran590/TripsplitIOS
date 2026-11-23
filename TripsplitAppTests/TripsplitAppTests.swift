@@ -229,6 +229,96 @@ final class TripsplitAppTests: XCTestCase {
         XCTAssertEqual(trip.endDate, Calendar.current.date(byAdding: .day, value: 3, to: startDate))
     }
 
+    func testCommunityImportAppendsToSelectedDayPreservesSourceAndSkipsDuplicates() throws {
+        var guide = CommunityTripGuide.preview
+        guide.restaurants[0].latitude = 38.71
+        guide.restaurants[0].longitude = -9.14
+        guide.restaurants[0].placeIdentifier = "restaurant-place-id"
+        guide.restaurants[0].address = "Test address, Lisbon"
+        let restaurant = try XCTUnwrap(guide.stopCandidates.first { $0.kind == .restaurant })
+        let store = TripStore()
+        let member = Person(name: "Local test traveler", color: .blue)
+        store.currentUser = member
+        store.usdRates["EUR"] = 0.9
+        let first = ItineraryDay(stops: [ItineraryStop(name: "Day one stop")])
+        let second = ItineraryDay(stops: [ItineraryStop(name: "Day two stop")])
+        let trip = Trip(
+            name: "Lisbon", currencyCode: "EUR", creatorID: member.id,
+            members: [member], budgets: [member.id: 325], location: "Lisbon, Portugal",
+            itinerary: Itinerary(totalBudget: 325, days: [first, second])
+        )
+        store.trips = [trip]
+
+        let result = try XCTUnwrap(store.importCommunityStops([restaurant, restaurant], into: trip.id, dayID: second.id))
+        XCTAssertEqual(result.added.count, 1)
+        XCTAssertEqual(result.dayNumber, 2)
+        XCTAssertEqual(result.duplicates, 1)
+        let updated = try XCTUnwrap(store.trip(trip.id))
+        XCTAssertEqual(updated.budgets, trip.budgets)
+        XCTAssertEqual(updated.itinerary?.totalBudget, 325)
+        XCTAssertEqual(updated.itinerary?.days[0], first)
+        XCTAssertEqual(updated.itinerary?.days[1].stops.first, second.stops.first)
+        let stop = try XCTUnwrap(result.added.first)
+        XCTAssertEqual(stop.kind, .restaurant)
+        XCTAssertEqual(stop.cost, 13.5)
+        XCTAssertEqual(stop.latitude, 38.71)
+        XCTAssertEqual(stop.longitude, -9.14)
+        XCTAssertEqual(stop.placeIdentifier, "restaurant-place-id")
+        XCTAssertTrue(stop.isUserPlaced)
+        XCTAssertEqual(stop.communitySource?.guideID, guide.id)
+        XCTAssertEqual(stop.communitySource?.stopID, guide.restaurants[0].id)
+        XCTAssertEqual(try JSONDecoder().decode(ItineraryStop.self, from: JSONEncoder().encode(stop)), stop)
+        XCTAssertNil(store.importCommunityStops([restaurant], into: trip.id, dayID: UUID()))
+    }
+
+    func testTripGuideDraftCopiesOnlySelectedStopsAndOptedInPins() throws {
+        let landmark = ItineraryStop(name: "Selected landmark", notes: "Private stop notes", cost: 150,
+                                     latitude: 35, longitude: 139, address: "Selected map address",
+                                     placeIdentifier: "selected-place-id", creatorNote: "Private creator note")
+        let restaurant = ItineraryStop(name: "Selected restaurant", kind: .restaurant,
+                                       latitude: 36, longitude: 140, address: "Private map address")
+        let privateStop = ItineraryStop(name: "Private stop")
+        let itinerary = Itinerary(totalBudget: 8_765, days: [
+            ItineraryDay(stops: [landmark, privateStop]), ItineraryDay(stops: [restaurant]),
+        ])
+        let draft = CommunityTripDraft(itinerary: itinerary, selected: [landmark.id, restaurant.id],
+                                       includeLocation: [landmark.id, privateStop.id])
+
+        XCTAssertEqual(draft.days, 2)
+        XCTAssertEqual(draft.preparedPlaces.map(\.name), [landmark.name])
+        XCTAssertEqual(draft.preparedRestaurants.map(\.name), [restaurant.name])
+        let place = try XCTUnwrap(draft.preparedPlaces.first)
+        XCTAssertEqual(place.address, landmark.address)
+        XCTAssertEqual(place.latitude, landmark.latitude)
+        XCTAssertEqual(place.placeIdentifier, landmark.placeIdentifier)
+        XCTAssertTrue(place.detail.isEmpty)
+        XCTAssertTrue(draft.budgetText.isEmpty)
+        XCTAssertTrue(draft.title.isEmpty)
+        XCTAssertTrue(draft.plannerNote.isEmpty)
+        XCTAssertNil(draft.preparedRestaurants.first?.address)
+        XCTAssertNil(draft.preparedRestaurants.first?.latitude)
+        XCTAssertNotEqual(place.id, landmark.id)
+    }
+
+    func testCommunityDraftLibraryRestoresByAccountAndPurgesOneAccount() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let owner = UUID()
+        let library = CommunityDraftLibrary(accountID: owner, root: root)
+        let other = CommunityDraftLibrary(accountID: UUID(), root: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var draft = CommunityTripDraft()
+        draft.title = "Weekend guide"
+        let record = CommunityDraftRecord(draft: draft, step: 4, coverJPEG: Data([1, 2, 3]), modifiedAt: Date(timeIntervalSince1970: 50))
+        try library.save(record)
+        XCTAssertEqual(try CommunityDraftLibrary(accountID: owner, root: root).records(), [record])
+        XCTAssertTrue(try other.records().isEmpty)
+        let otherRecord = CommunityDraftRecord(draft: .init())
+        try other.save(otherRecord)
+        try library.purge()
+        XCTAssertTrue(try library.records().isEmpty)
+        XCTAssertEqual(try other.records(), [otherRecord])
+    }
+
     func testCommunityAutocompletePlaceMetadataReachesStarterItinerary() {
         var guide = CommunityTripGuide.preview
         guide.places[0].address = "Largo das Portas do Sol, Lisboa"
@@ -656,6 +746,33 @@ final class TripsplitAppTests: XCTestCase {
         )
         let decoded = try JSONDecoder().decode(FeedPost.self, from: JSONEncoder().encode(post))
         XCTAssertEqual(decoded.location, location)
+    }
+
+    func testFeedPollAndExpenseSnapshotRoundTripAndPinning() throws {
+        let poll = FeedPoll(options: ["Ichiran Ramen", "Tsukiji Sushi", "Yakitori"])
+        let snapshot = FeedExpenseSnapshot(
+            expenseID: UUID(uuidString: "D1000000-0000-0000-0000-000000000001")!,
+            title: "Ramen dinner",
+            amountText: "¥9,840",
+            payerName: "Alex",
+            participantCount: 3,
+            itemCount: 3
+        )
+        let body = FeedPost.composeBody(caption: "Dinner vote & bill!", poll: poll, expense: snapshot)
+        let post = FeedPost(authorID: alice.id, authorName: alice.name, text: body)
+        let parsed = post.parsedContent
+
+        XCTAssertEqual(parsed.caption, "Dinner vote & bill!")
+        XCTAssertEqual(parsed.poll, poll)
+        XCTAssertEqual(parsed.expense, snapshot)
+
+        // Legacy trip JSON without pinnedFeedPostIDs must still decode with empty default.
+        let trip = Trip(name: "Tokyo", currencyCode: "JPY", creatorID: alice.id, members: [alice, bob], budgets: [:])
+        let encoded = try JSONEncoder().encode(trip)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        json.removeValue(forKey: "pinnedFeedPostIDs")
+        let decodedTrip = try JSONDecoder().decode(Trip.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(decodedTrip.pinnedFeedPostIDs.isEmpty)
     }
 
     func testLegacyExpenseDecodesWithoutLocation() throws {

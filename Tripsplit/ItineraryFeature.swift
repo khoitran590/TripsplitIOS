@@ -85,6 +85,7 @@ nonisolated struct ItineraryStop: Identifiable, Codable, Equatable {
     /// Map tab resolving the stop's name. Map keeps its hands off those pins: they are
     /// deliberate, even when they sit far outside the trip's destination.
     var isUserPlaced: Bool = false
+    var communitySource: CommunityStopSource? = nil
     /// The trip creator's "why this spot" note, shown to every member. Only the
     /// creator can write it (enforced in the UI; the trip blob itself is member-writable).
     var creatorNote: String = ""
@@ -114,6 +115,7 @@ nonisolated struct ItineraryStop: Identifiable, Codable, Equatable {
         aiAliases: [String] = [],
         aiHintConfidence: Double? = nil,
         isUserPlaced: Bool = false,
+        communitySource: CommunityStopSource? = nil,
         creatorNote: String = "",
         comments: [ExpenseComment] = []
     ) {
@@ -138,6 +140,7 @@ nonisolated struct ItineraryStop: Identifiable, Codable, Equatable {
         self.aiAliases = aiAliases
         self.aiHintConfidence = aiHintConfidence
         self.isUserPlaced = isUserPlaced
+        self.communitySource = communitySource
         self.creatorNote = creatorNote
         self.comments = comments
     }
@@ -146,7 +149,7 @@ nonisolated struct ItineraryStop: Identifiable, Codable, Equatable {
         case id, name, kind, time, notes, cost, latitude, longitude, address, area
         case placeIdentifier, resolvedName, resolutionConfidence, locationSource, resolutionVersion
         case aiCanonicalName, aiAreaHint, aiAddressHint, aiAliases, aiHintConfidence
-        case isUserPlaced, creatorNote, comments
+        case isUserPlaced, communitySource, creatorNote, comments
     }
 
     // Every field decodes with a default so trips stored before a field existed keep loading.
@@ -173,6 +176,7 @@ nonisolated struct ItineraryStop: Identifiable, Codable, Equatable {
         aiAliases = try c.decodeIfPresent([String].self, forKey: .aiAliases) ?? []
         aiHintConfidence = try c.decodeIfPresent(Double.self, forKey: .aiHintConfidence)
         isUserPlaced = try c.decodeIfPresent(Bool.self, forKey: .isUserPlaced) ?? false
+        communitySource = try c.decodeIfPresent(CommunityStopSource.self, forKey: .communitySource)
         creatorNote = try c.decodeIfPresent(String.self, forKey: .creatorNote) ?? ""
         comments = try c.decodeIfPresent([ExpenseComment].self, forKey: .comments) ?? []
     }
@@ -712,6 +716,7 @@ struct CreateItineraryView: View {
                     VStack(spacing: Theme.Space.section) {
                         header
                         whereCard
+                        communityStarterLink
                         budgetCard
                         daysCard
                         aiPlanCard
@@ -729,6 +734,33 @@ struct CreateItineraryView: View {
             }
             .safeAreaInset(edge: .bottom) { createButton }
         }
+    }
+
+    private var communityStarterLink: some View {
+        NavigationLink {
+            CommunityGuideBrowser(title: "Community guides", search: location.split(separator: ",").first.map(String.init) ?? "") { guide in
+                NavigationLink {
+                    let bookmark = CommunityTripGuide.bookmarkID(guide.id)
+                    DestinationDetailView(
+                        destination: guide.destination,
+                        isSaved: store.userProfile.savedDestinationIDs.contains(bookmark),
+                        onToggleSave: { store.toggleSavedGuide(bookmark) },
+                        onUseAsPlan: { plan in
+                            guard store.trip(plan.id) == nil else { return }
+                            let trip = plan.trip(creator: store.currentUser)
+                            store.addTrip(trip)
+                            onCreated(trip.id)
+                            dismiss()
+                        }
+                    )
+                } label: {
+                    CommunityGuideRow(guide: guide)
+                }
+            }
+        } label: {
+            Label("Browse community guides", systemImage: "person.2")
+        }
+        .buttonStyle(AppActionStyle(primary: false))
     }
 
     private var header: some View {
@@ -948,6 +980,8 @@ struct CreateItineraryView: View {
 struct ItineraryDetailView: View {
     @Environment(TripStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(AuthStore.self) private var auth
+    @Environment(CommunityTripsModel.self) private var communityTrips
     let tripID: Trip.ID
     /// Hidden when the planner is opened from inside the trip detail screen, where a
     /// "Trip Details" shortcut would just nest another copy of that screen.
@@ -955,6 +989,10 @@ struct ItineraryDetailView: View {
 
     @State private var selectedDayIndex = 0
     @State private var isAddingStop = false
+    @State private var communityDayID: ItineraryDay.ID?
+    @State private var showGuideStopSelection = false
+    @State private var selectedGuideDraft: CommunityDraftRecord?
+    @State private var tripGuideDraft: CommunityDraftRecord?
     /// The stop whose details sheet (note, comments, edit) is open.
     @State private var viewingStop: ItineraryStop?
     @State private var expenseStop: ItineraryStop?
@@ -1046,6 +1084,13 @@ struct ItineraryDetailView: View {
                     } label: {
                         Label("Edit Budget", systemImage: "pencil")
                     }
+                    if auth.communityAuthorID == trip.creatorID {
+                        Button {
+                            showGuideStopSelection = true
+                        } label: {
+                            Label("Publish a guide", systemImage: "person.2")
+                        }
+                    }
                    Divider()
                     Button(role: .destructive) {
                         showRemoveConfirm = true
@@ -1055,6 +1100,7 @@ struct ItineraryDetailView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("Itinerary options")
             }
         }
         .onAppear {
@@ -1080,6 +1126,45 @@ struct ItineraryDetailView: View {
         }
         .sheet(isPresented: $showTripDetails) {
             TripDetailView(tripID: tripID)
+        }
+        .sheet(isPresented: $showGuideStopSelection, onDismiss: {
+            tripGuideDraft = selectedGuideDraft
+            selectedGuideDraft = nil
+        }) {
+            TripGuideSelectionView(itinerary: itinerary) { record in
+                selectedGuideDraft = record
+                showGuideStopSelection = false
+            }
+        }
+        .sheet(item: $tripGuideDraft) { record in
+            if let ownerID = auth.communityAuthorID, ownerID == trip.creatorID {
+                CommunityTripSubmissionView(ownerID: ownerID, record: record, recordIsSaved: false) { draft, cover in
+                    try await communityTrips.publish(draft, coverJPEG: cover, authorID: ownerID, using: store)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { communityDayID != nil },
+            set: { if !$0 { communityDayID = nil } }
+        )) {
+            NavigationStack {
+                CommunityGuideBrowser(
+                    title: "Community places",
+                    search: trip.location?.split(separator: ",").first.map(String.init) ?? ""
+                ) { guide in
+                    NavigationLink {
+                        CommunityStopPicker(guide: guide, tripID: tripID, dayID: communityDayID,
+                                            onAdded: { selectedDayIndex = $0 }, onDone: { communityDayID = nil })
+                    } label: {
+                        CommunityGuideRow(guide: guide)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { communityDayID = nil }
+                    }
+                }
+            }
         }
         .sheet(isPresented: $showItineraryAIConsent) {
             AIConsentDisclosureView(purpose: .itineraryGeneration) { granted in
@@ -1652,6 +1737,15 @@ struct ItineraryDetailView: View {
             .background(Theme.accentPastel, in: .capsule)
             .shadow(color: Theme.elevatedShadow, radius: 8, y: 4)
             .padding(.top, 4)
+
+            if itinerary.days.indices.contains(dayIndex) {
+                Button {
+                    communityDayID = itinerary.days[dayIndex].id
+                } label: {
+                    Label("Browse community places", systemImage: "person.2")
+                }
+                .buttonStyle(AppActionStyle(primary: false))
+            }
         }
         .panelPadding(horizontal: Theme.Space.card, vertical: Theme.Space.card)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2390,6 +2484,12 @@ struct ItineraryStopDetailView: View {
                         .font(Theme.Typography.secondary)
                         .padding(.top, 4)
                 }
+                if let source = stop.communitySource {
+                    Label("From \(source.guideTitle)", systemImage: "person.2")
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.top, 4)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -2892,6 +2992,7 @@ struct ItineraryStopEditorView: View {
             aiAliases: keepsAIHints ? stop?.aiAliases ?? [] : [],
             aiHintConfidence: keepsAIHints ? stop?.aiHintConfidence : nil,
             isUserPlaced: isUserPlaced && latitude != nil,
+            communitySource: stop?.communitySource,
             creatorNote: stop?.creatorNote ?? "",
             comments: stop?.comments ?? []
         )

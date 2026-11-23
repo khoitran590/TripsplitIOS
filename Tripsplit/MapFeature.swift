@@ -387,13 +387,25 @@ struct MapScreen: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .onChange(of: mapModel.navigateRequest) { recenterOnFocus(force: true) }
+        .onChange(of: mapModel.navigateRequest) {
+            if let saved = mapModel.takeRequestedSavedPlace() {
+                showSavedPlace(MapPlace(saved: saved))
+            } else {
+                recenterOnFocus(force: true)
+            }
+        }
         .onChange(of: coordinateKey) { recenterOnFocus() }
-        // A curated tap can occur before the Map tab has been mounted for the first
-        // time. `onChange` alone then has no prior value to compare; this task runs
-        // once the active Map view exists, guaranteeing that the pin is centered.
+        // A curated or saved-place tap can occur before the Map tab has been mounted for
+        // the first time. `onChange` alone then has no prior value to compare; this task
+        // runs once the active Map view exists, guaranteeing that the pin is centered.
         .task(id: mapModel.navigateRequest) {
-            guard isActive, mapModel.focus != nil else { return }
+            guard isActive else { return }
+            if let saved = mapModel.takeRequestedSavedPlace() {
+                await Task.yield()
+                showSavedPlace(MapPlace(saved: saved))
+                return
+            }
+            guard mapModel.focus != nil else { return }
             await Task.yield()
             recenterOnFocus(force: true)
             await resolveCuratedCompanionPlaces()

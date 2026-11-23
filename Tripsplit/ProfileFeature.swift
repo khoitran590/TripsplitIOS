@@ -58,10 +58,14 @@ struct ProfileScreen: View {
 struct ProfileDetailView: View {
     @Environment(TripStore.self) private var store
     @Environment(FriendsStore.self) private var friends
+    @Environment(ExploreMapModel.self) private var mapModel
 
-    @State private var showEditor = false
+    @State private var editorTarget: EditProfileTarget?
     @State private var showSettings = false
     @State private var selectedTrip: Trip?
+    @State private var selectedDestination: Destination?
+    @State private var showSavedPlaces = false
+    @State private var checklistDismissed = false
     /// A friend's profile opened from the Friends rail.
     @State private var viewingProfile: SharedProfileLink?
     /// Set when "Share card" is picked; the sheet renders the picture from it.
@@ -143,14 +147,7 @@ struct ProfileDetailView: View {
                 switch audience {
                 case .friends:
                     ProfileShowcaseContent(profile: friendsPreview) {
-                        VStack(spacing: 10) {
-                            audiencePicker
-                            Label("This is what friends see when they open your link. Balances, friends and saved places stay private.",
-                                  systemImage: "eye.fill")
-                                .font(.app(.footnote))
-                                .foregroundStyle(Theme.textSecondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                        friendsPreviewBanner
                     }
                 case .me:
                     ProfileHeader(person: store.currentUser, imageData: store.profileImageData,
@@ -159,16 +156,25 @@ struct ProfileDetailView: View {
                                   birthday: store.userProfile.dateOfBirth.map {
                                       MonthDay(date: $0, calendar: UserProfile.dobCalendar)
                                   },
-                                  onEditPhoto: { showEditor = true })
+                                  onEditPhoto: { editorTarget = EditProfileTarget(section: .photo) },
+                                  onEditCover: { showCoverPicker = true })
 
                     profileActions
 
-                    audiencePicker
+                    if !stats.isEmpty {
+                        statsCard
+                    }
+
+                    IncomingFriendRequestsSection()
 
                     setupChecklist
 
-                    if !stats.isEmpty {
-                        statsCard
+                    placesSection
+
+                    tripsSection
+
+                    FriendsSection(showsIncomingRequests: false) { token in
+                        viewingProfile = SharedProfileLink(token: token)
                     }
 
                     let notes = store.userProfile.showcase.answeredPrompts
@@ -176,23 +182,13 @@ struct ProfileDetailView: View {
                         TravelNotesSection(notes: notes)
                     }
 
-                    badgesSection
-
-                    FriendsSection { token in
-                        viewingProfile = SharedProfileLink(token: token)
-                    }
-
-                    placesSection
-
                     momentsSection
 
                     bucketListSection
 
-                    savedSection
+                    badgesSection
 
-                    tripsSection
-
-                    balancesRow
+                    privateSection
                 }
             }
             .padding()
@@ -221,6 +217,9 @@ struct ProfileDetailView: View {
         .task { await friends.refresh() }
         // Rates back the converted figure on the balances row.
         .task { await store.refreshRates() }
+        .task(id: store.currentUser.id) {
+            checklistDismissed = UserDefaults.standard.bool(forKey: checklistDismissedKey)
+        }
         // The profile's cover is the share card's cover too. `ProfileShareSheet` reads the
         // device setting, so it follows the profile; a cover picked on this device before
         // covers were saved to the profile is carried up once.
@@ -231,8 +230,8 @@ struct ProfileDetailView: View {
                 store.updateShowcase { $0.cover = shareCardCover.rawValue }
             }
         }
-        .sheet(isPresented: $showEditor) {
-            EditProfileView()
+        .sheet(item: $editorTarget) { target in
+            EditProfileView(initialSection: target.section)
         }
         // `showsProfileLink: false` — the profile page is already on screen behind this
         // sheet, so Settings must not offer to push another copy of it.
@@ -244,6 +243,20 @@ struct ProfileDetailView: View {
         }
         .sheet(item: $selectedTrip) { trip in
             TripDetailView(tripID: trip.id)
+        }
+        .sheet(item: $selectedDestination) { destination in
+            NavigationStack {
+                DestinationDetailView(
+                    destination: destination,
+                    isSaved: store.userProfile.savedDestinationIDs.contains(destination.id),
+                    onToggleSave: { toggleSavedDestination(destination) }
+                )
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { selectedDestination = nil }
+                    }
+                }
+            }
         }
         .sheet(item: $viewingProfile) { link in
             NavigationStack {
@@ -259,6 +272,20 @@ struct ProfileDetailView: View {
         .sheet(isPresented: $showCoverPicker) {
             ShareCardCoverPicker(cover: coverBinding)
                 .presentationDetents([.height(320)])
+        }
+        .sheet(isPresented: $showSavedPlaces) {
+            ProfileSavedPlacesSheet(
+                destinations: savedDestinations,
+                mapPlaces: store.userProfile.savedMapPlaces,
+                onSelectDestination: { destination in
+                    showSavedPlaces = false
+                    selectedDestination = destination
+                },
+                onSelectMapPlace: { place in
+                    showSavedPlaces = false
+                    mapModel.showSavedPlace(place)
+                }
+            )
         }
     }
 
@@ -292,13 +319,6 @@ struct ProfileDetailView: View {
             } label: {
                 Label("Share Card", systemImage: "photo")
             }
-            // Reachable without rendering a card first: the cover is a standing
-            // preference, not a per-share decision.
-            Button {
-                showCoverPicker = true
-            } label: {
-                Label("Cover", systemImage: "paintpalette")
-            }
         } label: {
             Label("Share", systemImage: "square.and.arrow.up")
                 .font(.app(.subheadline, .semibold))
@@ -306,9 +326,6 @@ struct ProfileDetailView: View {
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
         .controlSurface(in: .capsule)
-        // Always present: while the share token is still loading the button is disabled
-        // rather than absent, which previously read as "this profile can't be shared".
-        .disabled(friends.shareURL() == nil)
         .accessibilityLabel("Share profile")
     }
 
@@ -319,7 +336,7 @@ struct ProfileDetailView: View {
             ? AnyLayout(VStackLayout(spacing: 10))
             : AnyLayout(HStackLayout(spacing: 10))
         return layout {
-            Button { showEditor = true } label: {
+            Button { editorTarget = EditProfileTarget(section: nil) } label: {
                 Text("Edit profile")
                     .font(.app(.subheadline, .semibold))
                     .foregroundStyle(Theme.onAccent)
@@ -332,28 +349,62 @@ struct ProfileDetailView: View {
         }
     }
 
-    /// Steps a new profile is still missing, shown until every one is done so a fresh
-    /// account gets a to-do list instead of a page of zeros.
+    private var checklistDismissedKey: String {
+        "profileChecklistDismissed_\(store.currentUser.id.uuidString.lowercased())"
+    }
+
+    private func toggleSavedDestination(_ destination: Destination) {
+        var ids = store.userProfile.savedDestinationIDs
+        if let index = ids.firstIndex(of: destination.id) {
+            ids.remove(at: index)
+        } else {
+            ids.append(destination.id)
+        }
+        store.updateSavedPlaces(destinationIDs: ids)
+    }
+
+    /// Steps a new profile is still missing, shown until every one is done or dismissed so
+    /// a fresh account gets a to-do list instead of a page of zeros.
     @ViewBuilder
     private var setupChecklist: some View {
-        let steps: [(title: LocalizedStringKey, done: Bool)] = [
-            ("Add a photo", store.profileImageData != nil || store.currentUser.avatarURL != nil),
-            ("Pick your travel style", !store.userProfile.showcase.knownStyles.isEmpty),
-            ("Answer a travel prompt", !store.userProfile.showcase.answeredPrompts.isEmpty),
-            ("Add 3 places you've been", visitedPlaces.count >= 3),
+        let steps: [(title: LocalizedStringKey, done: Bool, section: EditProfileSection)] = [
+            ("Add a photo", store.profileImageData != nil || store.currentUser.avatarURL != nil, .photo),
+            ("Pick your travel style", !store.userProfile.showcase.knownStyles.isEmpty, .styles),
+            ("Answer a travel prompt", !store.userProfile.showcase.answeredPrompts.isEmpty, .notes),
+            ("Add 3 places you've been", visitedPlaces.count >= 3, .places),
         ]
         let hasFriend = !friends.friends.isEmpty
         let doneCount = steps.filter(\.done).count + (hasFriend ? 1 : 0)
         let total = steps.count + 1
-        if doneCount < total {
+        if !checklistDismissed, doneCount < total {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Make it yours")
-                        .font(.app(.title3, .bold))
-                        .foregroundStyle(Theme.ink)
-                    Text("Friends see this page when you share your link.")
-                        .font(.app(.subheadline))
-                        .foregroundStyle(Theme.textSecondary)
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Make it yours")
+                            .font(.app(.title3, .bold))
+                            .foregroundStyle(Theme.ink)
+                        Text("Friends see this page when you share your link.")
+                            .font(.app(.subheadline))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        withAnimation(.snappy) {
+                            checklistDismissed = true
+                            UserDefaults.standard.set(true, forKey: checklistDismissedKey)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.app(.footnote, .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(Theme.fieldBackground, in: .circle)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(-8)
+                    .accessibilityLabel("Dismiss setup checklist")
                 }
                 HStack(spacing: 10) {
                     ProgressView(value: Double(doneCount), total: Double(total))
@@ -365,7 +416,7 @@ struct ProfileDetailView: View {
                 }
                 VStack(spacing: 0) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                        Button { showEditor = true } label: {
+                        Button { editorTarget = EditProfileTarget(section: step.section) } label: {
                             checklistRow(step.title, done: step.done)
                         }
                         .buttonStyle(.plain)
@@ -420,13 +471,34 @@ struct ProfileDetailView: View {
         PublicProfile.preview(of: store.userProfile, user: store.currentUser, trips: store.trips)
     }
 
-    private var audiencePicker: some View {
-        Picker("Viewing as", selection: $audience.animation(.snappy)) {
-            Text("Me").tag(ProfileAudience.me)
-            Text("Friends").tag(ProfileAudience.friends)
+    private var friendsPreviewBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye.fill")
+                .font(.app(.subheadline, .semibold))
+                .foregroundStyle(Theme.accent)
+                .accessibilityHidden(true)
+            Text("Viewing as friends. Balances, friends and saved places stay private.")
+                .font(.app(.footnote))
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(.snappy) { audience = .me }
+            } label: {
+                Text("Done")
+                    .font(.app(.footnote, .semibold))
+                    .foregroundStyle(Theme.onAccent)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 34)
+                    .background(Theme.accent, in: .capsule)
+                    .frame(minHeight: 44)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Exit friends preview")
         }
-        .pickerStyle(.segmented)
-        .accessibilityLabel("Viewing as")
+        .panelPadding(horizontal: 14, vertical: 10)
+        .homePanel(cornerRadius: Theme.cardRadius)
     }
 
     /// Picking a cover saves it to the profile (friends see it on the banner) and to the
@@ -440,8 +512,7 @@ struct ProfileDetailView: View {
         }
     }
 
-    /// Picked trip-feed photos, or — once there are trips to post from — an invitation to
-    /// pick some.
+    /// Picked trip-feed photos, shown once the owner has chosen moments.
     @ViewBuilder
     private var momentsSection: some View {
         let moments = store.userProfile.showcase.moments
@@ -451,29 +522,6 @@ struct ProfileDetailView: View {
                     .font(.app(.subheadline, .semibold))
                     .frame(minHeight: 44)
             }
-        } else if !store.trips.isEmpty {
-            HStack(spacing: 14) {
-                Image(systemName: "photo.stack.fill")
-                    .font(.app(.title3))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 44, height: 44)
-                    .background(Theme.accent.opacity(0.12), in: .circle)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Moments")
-                        .font(.app(.headline))
-                        .foregroundStyle(Theme.ink)
-                    Text("Pick photos from your trip feeds to show on your profile.")
-                        .font(.app(.footnote))
-                        .foregroundStyle(Theme.textSecondary)
-                }
-                Spacer(minLength: 8)
-                Button("Choose") { showMomentsPicker = true }
-                    .font(.app(.subheadline, .semibold))
-                    .frame(minHeight: 44)
-            }
-            .panelPadding(horizontal: 16, vertical: 12)
-            .homePanel(cornerRadius: Theme.cardRadius)
         }
     }
 
@@ -515,7 +563,7 @@ struct ProfileDetailView: View {
             let progress = badge.progress(stats)
             return (badge: badge, current: progress.current, target: progress.target)
         }
-        if !earned.isEmpty || next != nil {
+        if !earned.isEmpty {
             BadgesSection(badges: earned, pinned: store.userProfile.showcase.pinned, next: next) { badge in
                 store.updateShowcase { showcase in
                     if let index = showcase.pinnedBadges.firstIndex(of: badge.rawValue) {
@@ -565,48 +613,79 @@ struct ProfileDetailView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Balances, private to the owner and out of the way: the profile used to lead with
-    /// a spent / owed / you-owe card, above anything about the person. The figures are
-    /// the Trips tab's own (`homeTotals`), and tapping goes there.
+    /// Owner-only rows grouped under one quiet "Only you see this" footer: Balances
+    /// (linking to the Trips tab) and Saved places (opening the saved bookmarks sheet).
     @ViewBuilder
-    private var balancesRow: some View {
-        if let onOpenTrips, !myTrips.isEmpty {
-            let totals = store.homeTotals(in: displayCurrency)
+    private var privateSection: some View {
+        let hasBalances = onOpenTrips != nil && !myTrips.isEmpty
+        let savedCount = store.userProfile.savedMapPlaces.count + savedDestinations.count
+        let hasSaved = savedCount > 0
+        if hasBalances || hasSaved {
             VStack(alignment: .leading, spacing: 8) {
                 Label("Only you see this", systemImage: "lock.fill")
                     .font(.app(.footnote, .semibold))
                     .foregroundStyle(.secondary)
-                Button(action: onOpenTrips) {
-                    HStack(spacing: 12) {
-                        Text("Balances")
-                            .font(.app(.body))
-                            .foregroundStyle(Theme.ink)
-                        Spacer(minLength: 8)
-                        Group {
-                            if totals.youOwe > 0 {
-                                Text("You owe \(formattedMoney(totals.youOwe, displayCurrency))")
-                                    .foregroundStyle(Theme.negative)
-                            } else if totals.owedToYou > 0 {
-                                Text("Owed to you \(formattedMoney(totals.owedToYou, displayCurrency))")
-                                    .foregroundStyle(Theme.positive)
-                            } else {
-                                Text("Settled up")
-                                    .foregroundStyle(.secondary)
+                VStack(spacing: 0) {
+                    if let onOpenTrips, !myTrips.isEmpty {
+                        let totals = store.homeTotals(in: displayCurrency)
+                        Button(action: onOpenTrips) {
+                            HStack(spacing: 12) {
+                                Text("Balances")
+                                    .font(.app(.body))
+                                    .foregroundStyle(Theme.ink)
+                                Spacer(minLength: 8)
+                                Group {
+                                    if totals.youOwe > 0 {
+                                        Text("You owe \(formattedMoney(totals.youOwe, displayCurrency))")
+                                            .foregroundStyle(Theme.negative)
+                                    } else if totals.owedToYou > 0 {
+                                        Text("Owed to you \(formattedMoney(totals.owedToYou, displayCurrency))")
+                                            .foregroundStyle(Theme.positive)
+                                    } else {
+                                        Text("Settled up")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .font(.app(.subheadline, .semibold))
+                                .monospacedDigit()
+                                Image(systemName: "chevron.right")
+                                    .font(.app(.footnote, .bold))
+                                    .foregroundStyle(.tertiary)
                             }
+                            .frame(minHeight: 52)
+                            .padding(.horizontal, 16)
+                            .contentShape(.rect)
                         }
-                        .font(.app(.subheadline, .semibold))
-                        .monospacedDigit()
-                        Image(systemName: "chevron.right")
-                            .font(.app(.footnote, .bold))
-                            .foregroundStyle(.tertiary)
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens the Trips tab")
                     }
-                    .frame(minHeight: 52)
-                    .padding(.horizontal, 16)
-                    .contentShape(.rect)
+                    if hasBalances && hasSaved {
+                        Divider().padding(.leading, 16)
+                    }
+                    if hasSaved {
+                        Button { showSavedPlaces = true } label: {
+                            HStack(spacing: 12) {
+                                Text("Saved places")
+                                    .font(.app(.body))
+                                    .foregroundStyle(Theme.ink)
+                                Spacer(minLength: 8)
+                                Text(verbatim: "\(savedCount)")
+                                    .font(.app(.subheadline, .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                Image(systemName: "chevron.right")
+                                    .font(.app(.footnote, .bold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .frame(minHeight: 52)
+                            .padding(.horizontal, 16)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Shows your saved guides and map bookmarks")
+                    }
                 }
-                .buttonStyle(.plain)
                 .homePanel(cornerRadius: Theme.cardRadius)
-                .accessibilityHint("Opens the Trips tab")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -638,54 +717,12 @@ struct ProfileDetailView: View {
             .foregroundStyle(.primary)
             .frame(width: 30, height: 30)
             .background(Theme.fieldBackground, in: .circle)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(.rect)
     }
 
     private func formattedMoney(_ value: Double, _ code: String) -> String {
         value.formatted(.currency(code: code).precision(.fractionLength(value < 1000 ? 2 : 0)))
-    }
-
-    /// Bookmarks made on the Map and Explore tabs. They have always been stored on the
-    /// profile (`savedMapPlaces` / `savedDestinationIDs`) but were only visible on the
-    /// screens that created them.
-    @ViewBuilder
-    private var savedSection: some View {
-        let mapPlaces = store.userProfile.savedMapPlaces
-        let destinations = savedDestinations
-        if !mapPlaces.isEmpty || !destinations.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                sectionHeading("Saved", count: mapPlaces.count + destinations.count)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(destinations) { destination in
-                            SavedDestinationCard(destination: destination)
-                                .contextMenu {
-                                    Button("Remove", role: .destructive) {
-                                        store.updateSavedPlaces(
-                                            destinationIDs: store.userProfile.savedDestinationIDs
-                                                .filter { $0 != destination.id }
-                                        )
-                                    }
-                                }
-                        }
-                        ForEach(mapPlaces) { place in
-                            SavedMapPlaceCard(place: place)
-                                .contextMenu {
-                                    Button("Remove", role: .destructive) {
-                                        store.updateSavedPlaces(
-                                            mapKeys: store.userProfile.savedPlaceKeys.filter { $0 != place.key },
-                                            mapPlaces: mapPlaces.filter { $0.key != place.key }
-                                        )
-                                    }
-                                }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-                .padding(.horizontal, -16)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
 
     @ViewBuilder
@@ -694,7 +731,7 @@ struct ProfileDetailView: View {
             PlacesShowcaseSection(title: "Where I've been", places: visitedPlaces,
                                   favorite: store.userProfile.showcase.favoritePlace,
                                   memory: store.userProfile.showcase.favoriteMemory) {
-                Button { showEditor = true } label: { headingDisc("plus") }
+                Button { editorTarget = EditProfileTarget(section: .places) } label: { headingDisc("plus") }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Add visited places")
             }
@@ -704,7 +741,7 @@ struct ProfileDetailView: View {
                     Text("Add places you've visited or set a location on your trips.")
                         .font(.app(.subheadline))
                         .foregroundStyle(Theme.textSecondary)
-                    Button("Add visited places") { showEditor = true }
+                    Button("Add visited places") { editorTarget = EditProfileTarget(section: .places) }
                         .font(.app(.subheadline, .semibold))
                         .frame(minHeight: 44)
                 }
@@ -800,6 +837,111 @@ enum ProfileTripFilter: CaseIterable, Identifiable {
 /// Whose eyes the Profile tab shows the page through.
 enum ProfileAudience: Hashable {
     case me, friends
+}
+
+private struct EditProfileTarget: Identifiable {
+    let id = UUID()
+    let section: EditProfileSection?
+}
+
+/// Sheet presenting the user's private bookmarks from Explore and Map, tucked behind the
+/// "Saved places" row in the Profile tab's "Only you see this" footer.
+private struct ProfileSavedPlacesSheet: View {
+    @Environment(TripStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    let destinations: [Destination]
+    let mapPlaces: [SavedMapPlace]
+    let onSelectDestination: (Destination) -> Void
+    let onSelectMapPlace: (SavedMapPlace) -> Void
+
+    private let columns = [GridItem(.adaptive(minimum: 120), spacing: 14, alignment: .top)]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if destinations.isEmpty && mapPlaces.isEmpty {
+                    ContentUnavailableView("No saved places", systemImage: "bookmark",
+                                           description: Text("Guides you save on Explore and places you bookmark on the Map show up here."))
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 24) {
+                            if !destinations.isEmpty {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Text("Saved guides")
+                                        .font(.app(.title3, .bold))
+                                        .foregroundStyle(Theme.ink)
+                                        .accessibilityAddTraits(.isHeader)
+                                    LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                                        ForEach(destinations) { destination in
+                                            Button { onSelectDestination(destination) } label: {
+                                                SavedDestinationCard(destination: destination)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .contextMenu {
+                                                Button("Add to bucket list") {
+                                                    addToBucketList("\(destination.city), \(destination.country)")
+                                                }
+                                                Button("Remove", role: .destructive) {
+                                                    store.updateSavedPlaces(
+                                                        destinationIDs: store.userProfile.savedDestinationIDs
+                                                            .filter { $0 != destination.id }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !mapPlaces.isEmpty {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Text("Map bookmarks")
+                                        .font(.app(.title3, .bold))
+                                        .foregroundStyle(Theme.ink)
+                                        .accessibilityAddTraits(.isHeader)
+                                    LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                                        ForEach(mapPlaces) { place in
+                                            Button { onSelectMapPlace(place) } label: {
+                                                SavedMapPlaceCard(place: place)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .contextMenu {
+                                                Button("Remove", role: .destructive) {
+                                                    store.updateSavedPlaces(
+                                                        mapKeys: store.userProfile.savedPlaceKeys.filter { $0 != place.key },
+                                                        mapPlaces: mapPlaces.filter { $0.key != place.key }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { AppBackground() }
+            .navigationTitle("Saved places")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func addToBucketList(_ name: String) {
+        store.updateShowcase { showcase in
+            guard showcase.bucketList.count < ProfileShowcase.bucketLimit,
+                  !showcase.bucketList.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame })
+            else { return }
+            showcase.bucketList.append(name)
+        }
+    }
 }
 
 /// Picks up to `ProfileShowcase.momentLimit` of the user's own trip-feed photos for the

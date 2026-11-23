@@ -235,6 +235,128 @@ final class TripsplitAppUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Day 1"].exists)
     }
 
+    func testSearchSaveAndImportCommunityRestaurantToExistingDay() throws {
+        app.launchArguments = ["-app-store-demo", "-ui-test-skip-onboarding", "-appearancePreference", "light"]
+        app.launch()
+        app.buttons["Search"].tap()
+        let search = app.textFields["Tokyo, beaches, ramen…"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("Lisbon")
+        let guide = app.buttons["community-guide-result-D3000000-0000-0000-0000-000000000001"]
+        XCTAssertTrue(guide.waitForExistence(timeout: 8))
+        guide.tap()
+        XCTAssertTrue(app.navigationBars["Lisbon"].waitForExistence(timeout: 5))
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Remove from saved"].exists)
+
+        let addPlaces = app.buttons["Add places to a trip"]
+        tapAfterScrolling(addPlaces)
+        let day = app.buttons["community-import-day"]
+        XCTAssertTrue(day.waitForExistence(timeout: 5))
+        day.tap()
+        let secondDay = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Day 2")).firstMatch
+        XCTAssertTrue(secondDay.waitForExistence(timeout: 5))
+        secondDay.tap()
+        let restaurant = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "O Trevo")).firstMatch
+        tapAfterScrolling(restaurant)
+        captureDesignScreen("Community-stop-picker")
+        app.buttons["import-community-stops"].tap()
+        let confirmation = app.alerts["Places added"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        XCTAssertTrue(confirmation.staticTexts["O Trevo added to Day 2."].exists)
+        confirmation.buttons["Done"].tap()
+
+        let guideBar = app.navigationBars["Lisbon"]
+        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
+        guideBar.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.staticTexts["Saved community guides"].waitForExistence(timeout: 5))
+
+        let existingTrip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Tokyo Together")).firstMatch
+        tapAfterScrolling(existingTrip)
+        XCTAssertTrue(app.navigationBars["Tokyo Together"].waitForExistence(timeout: 5))
+        let targetDay = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Day 2")).firstMatch
+        targetDay.tap()
+        XCTAssertEqual(targetDay.value as? String, "3 stops")
+        let browse = app.buttons["Browse community places"]
+        tapAfterScrolling(browse)
+        XCTAssertTrue(app.navigationBars["Community places"].waitForExistence(timeout: 5))
+        let placeSearch = app.searchFields.firstMatch
+        XCTAssertTrue(placeSearch.waitForExistence(timeout: 5))
+        XCTAssertEqual(placeSearch.value as? String, "Tokyo")
+        placeSearch.tap()
+        placeSearch.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Tokyo".count) + "Lisbon")
+        let listedGuide = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Lisbon Like a Local")).firstMatch
+        XCTAssertTrue(listedGuide.waitForExistence(timeout: 8))
+        listedGuide.tap()
+        XCTAssertTrue(app.navigationBars["Lisbon Like a Local"].waitForExistence(timeout: 5))
+        let duplicate = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Already on this day")).firstMatch
+        for _ in 0..<6 {
+            if duplicate.exists { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(duplicate.exists)
+        XCTAssertFalse(duplicate.isEnabled)
+        XCTAssertFalse(app.buttons["import-community-stops"].isEnabled)
+    }
+
+    func testTripGuidePreviewAndPrivateDraftResumeAfterRelaunch() throws {
+        app.launchArguments = ["-app-store-demo", "-ui-test-skip-onboarding", "-appearancePreference", "light"]
+        app.launch()
+        let trip = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Tokyo Together")).firstMatch
+        tapAfterScrolling(trip)
+        XCTAssertTrue(app.navigationBars["Tokyo Together"].waitForExistence(timeout: 5))
+        app.buttons["Itinerary options"].tap()
+        app.buttons["Publish a guide"].tap()
+        XCTAssertTrue(app.navigationBars["Choose stops to share"].waitForExistence(timeout: 5))
+        let continueButton = app.buttons["Continue to guide"]
+        XCTAssertFalse(continueButton.isEnabled)
+        let temple = app.switches["Sensō-ji"]
+        XCTAssertTrue(temple.waitForExistence(timeout: 5))
+        temple.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+        XCTAssertEqual(temple.value as? String, "1")
+        XCTAssertEqual(app.switches["Include map location"].value as? String, "0")
+        continueButton.tap()
+
+        let editor = app.navigationBars["Share a trip"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let title = "Tokyo draft \(UUID().uuidString.prefix(6))"
+        let titleField = app.textFields["Guide title"]
+        titleField.tap()
+        titleField.typeText(title)
+        app.buttons["Done"].tap()
+        app.buttons["Next: Things to do"].tap()
+        XCTAssertTrue(app.staticTexts["Sensō-ji"].exists)
+        app.buttons["Next: Places to eat"].tap()
+        app.buttons["Next: Local tips"].tap()
+        app.buttons["Review guide"].tap()
+        tapAfterScrolling(app.buttons["Preview public guide"])
+        let preview = app.navigationBars["Public preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        let publicList = app.descendants(matching: .any).matching(identifier: "community-public-preview").firstMatch
+        XCTAssertTrue(publicList.staticTexts["Sensō-ji"].exists)
+        XCTAssertFalse(publicList.staticTexts["Arrive before the crowds"].exists)
+        XCTAssertFalse(publicList.staticTexts["Ramen dinner"].exists)
+        XCTAssertFalse(publicList.staticTexts["Asakusa, Tokyo"].exists)
+        captureDesignScreen("Community-public-preview")
+        preview.buttons.element(boundBy: 0).tap()
+        editor.buttons["Save draft"].tap()
+        XCTAssertTrue(app.navigationBars["Tokyo Together"].waitForExistence(timeout: 5))
+
+        app.terminate()
+        app.launch()
+        tapAfterScrolling(app.buttons["My Guides"])
+        XCTAssertTrue(app.navigationBars["My Guides"].waitForExistence(timeout: 5))
+        captureDesignScreen("Community-my-guides")
+        let savedDraft = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        tapAfterScrolling(savedDraft)
+        XCTAssertTrue(app.buttons["Preview public guide"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Publish to community"].exists)
+    }
+
     private func openCommunityStartingPlan(extraArguments: [String] = ["-appearancePreference", "light"]) {
         app.launchArguments = [
             "-app-store-demo", "-ui-test-skip-onboarding", "-ui-test-empty-trips",

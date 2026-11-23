@@ -16,6 +16,8 @@ final class ExploreMapModel {
     /// directly, avoiding a return to the Explore root followed by another search.
     private(set) var requestedItineraryID: Trip.ID?
     private(set) var exploreRequest = 0
+    /// A Profile-tab tap on a saved place asks the Map tab to focus that bookmark.
+    private(set) var requestedSavedPlace: SavedMapPlace?
     /// The tab the user was on when they jumped to the map, so the map's Back button
     /// can return them exactly where they were.
     var originTab: DockTab = .explore
@@ -28,6 +30,17 @@ final class ExploreMapModel {
     func takeRequestedItinerary() -> Trip.ID? {
         defer { requestedItineraryID = nil }
         return requestedItineraryID
+    }
+
+    func showSavedPlace(_ place: SavedMapPlace) {
+        focus = nil
+        requestedSavedPlace = place
+        navigateRequest += 1
+    }
+
+    func takeRequestedSavedPlace() -> SavedMapPlace? {
+        defer { requestedSavedPlace = nil }
+        return requestedSavedPlace
     }
 
     /// Focus the Map tab on `item` within `destination`. Shows the city center

@@ -52,6 +52,115 @@ nonisolated struct FeedPost: Identifiable, Codable {
     }
 }
 
+/// A group poll embedded inside a feed post. Options are encoded inside `FeedPost.text`
+/// via `[poll]...[/poll]` and votes live in `FeedPost.reactions["poll:<index>"]` so they
+/// sync through the existing `update_feed_interactions` RPC with zero schema drift.
+nonisolated struct FeedPoll: Equatable, Sendable {
+    var options: [String]
+
+    static func reactionKey(for index: Int) -> String { "poll:\(index)" }
+    static func isPollReactionKey(_ key: String) -> Bool { key.hasPrefix("poll:") }
+}
+
+/// A snapshot of a trip expense shared to the feed. Encoded inside `FeedPost.text`
+/// via `[expense]...[/expense]` so members can see the bill summary and tap through
+/// to `ExpenseDetailView`.
+nonisolated struct FeedExpenseSnapshot: Equatable, Sendable {
+    var expenseID: UUID
+    var title: String
+    var amountText: String
+    var payerName: String
+    var participantCount: Int
+    var itemCount: Int
+}
+
+/// Parsed representation of `FeedPost.text`, separating user caption text from any
+/// attached `FeedPoll` or `FeedExpenseSnapshot`.
+nonisolated struct FeedParsedContent: Equatable, Sendable {
+    var caption: String
+    var poll: FeedPoll?
+    var expense: FeedExpenseSnapshot?
+}
+
+extension FeedPost {
+    private static let pollStartTag = "[poll]"
+    private static let pollEndTag = "[/poll]"
+    private static let expenseStartTag = "[expense]"
+    private static let expenseEndTag = "[/expense]"
+
+    nonisolated static func composeBody(
+        caption: String,
+        poll: FeedPoll? = nil,
+        expense: FeedExpenseSnapshot? = nil
+    ) -> String {
+        var parts: [String] = []
+        let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            parts.append(trimmed)
+        }
+        if let poll {
+            let cleanOptions = poll.options
+                .map { $0.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if cleanOptions.count >= 2 {
+                parts.append(([pollStartTag] + cleanOptions + [pollEndTag]).joined(separator: "\n"))
+            }
+        }
+        if let expense {
+            let safeTitle = expense.title.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ")
+            let safeAmount = expense.amountText.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ")
+            let safePayer = expense.payerName.replacingOccurrences(of: "|", with: "/").replacingOccurrences(of: "\n", with: " ")
+            let payload = "\(expense.expenseID.uuidString)|\(safeTitle)|\(safeAmount)|\(safePayer)|\(expense.participantCount)|\(expense.itemCount)"
+            parts.append("\(expenseStartTag)\n\(payload)\n\(expenseEndTag)")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    nonisolated var parsedContent: FeedParsedContent {
+        var remaining = text
+        var parsedPoll: FeedPoll?
+        var parsedExpense: FeedExpenseSnapshot?
+
+        if let start = remaining.range(of: Self.pollStartTag),
+           let end = remaining.range(of: Self.pollEndTag, range: start.upperBound..<remaining.endIndex) {
+            let inner = String(remaining[start.upperBound..<end.lowerBound])
+            let options = inner
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if options.count >= 2 {
+                parsedPoll = FeedPoll(options: options)
+            }
+            remaining.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+
+        if let start = remaining.range(of: Self.expenseStartTag),
+           let end = remaining.range(of: Self.expenseEndTag, range: start.upperBound..<remaining.endIndex) {
+            let inner = String(remaining[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let fields = inner.components(separatedBy: "|")
+            if fields.count >= 5, let id = UUID(uuidString: fields[0]) {
+                let count = Int(fields[4]) ?? 1
+                let items = fields.count >= 6 ? (Int(fields[5]) ?? 0) : 0
+                parsedExpense = FeedExpenseSnapshot(
+                    expenseID: id,
+                    title: fields[1],
+                    amountText: fields[2],
+                    payerName: fields[3],
+                    participantCount: count,
+                    itemCount: items
+                )
+            }
+            remaining.removeSubrange(start.lowerBound..<end.upperBound)
+        }
+
+        return FeedParsedContent(
+            caption: remaining.trimmingCharacters(in: .whitespacesAndNewlines),
+            poll: parsedPoll,
+            expense: parsedExpense
+        )
+    }
+}
+
 // MARK: - Feed repository (Supabase PostgREST)
 
 /// Reads and writes `public.trip_feed_posts` directly over PostgREST. RLS scopes every
@@ -448,6 +557,10 @@ extension TripStore {
     }
 
     private func loadFeedPage(for tripID: Trip.ID, append: Bool) async throws {
+        if AppStoreDemoData.isEnabled {
+            if feedPostsByTrip[tripID] == nil { feedPostsByTrip[tripID] = [] }
+            return
+        }
         let epoch = feedEpoch
         let requestID = UUID()
         feedRequests[tripID] = requestID
@@ -581,6 +694,10 @@ extension TripStore {
     /// Inserts the post on the server first, then shows it — a post that failed to save
     /// should never appear in the feed.
     func addFeedPost(_ post: FeedPost, to tripID: Trip.ID) async throws {
+        if AppStoreDemoData.isEnabled {
+            feedPostsByTrip[tripID, default: []].insert(post, at: 0)
+            return
+        }
         guard let accessToken = try await authorizedAccessToken() else {
             throw AuthError(message: "Sign in to post to the trip feed.")
         }
@@ -678,6 +795,103 @@ extension TripStore {
         }
     }
 
+    /// Votes (or changes the current user's vote) on a feed post poll. Stored inside
+    /// `post.reactions["poll:<index>"]` so it syncs through `update_feed_interactions`
+    /// while modifying only the caller's own UUID across the poll keys.
+    func toggleFeedPollVote(optionIndex: Int, optionCount: Int, on postID: FeedPost.ID, in tripID: Trip.ID) {
+        mutateFeedPost(postID, in: tripID) { post in
+            let targetKey = FeedPoll.reactionKey(for: optionIndex)
+            let alreadyVoted = (post.reactions[targetKey] ?? []).contains(currentUser.id)
+            for idx in 0..<max(optionCount, optionIndex + 1) {
+                let key = FeedPoll.reactionKey(for: idx)
+                var voters = post.reactions[key] ?? []
+                voters.removeAll { $0 == currentUser.id }
+                post.reactions[key] = voters.isEmpty ? nil : voters
+            }
+            if !alreadyVoted {
+                var voters = post.reactions[targetKey] ?? []
+                voters.append(currentUser.id)
+                post.reactions[targetKey] = voters
+            }
+        }
+    }
+
+    /// Whether a feed post is pinned to the top of the trip's feed.
+    func isFeedPostPinned(_ postID: FeedPost.ID, in tripID: Trip.ID) -> Bool {
+        trip(tripID)?.pinnedFeedPostIDs.contains(postID) ?? false
+    }
+
+    /// Pins or unpins a feed post on the trip, persisting to the shared trip state.
+    func togglePinnedFeedPost(_ postID: FeedPost.ID, in tripID: Trip.ID) {
+        guard var updated = trip(tripID) else { return }
+        if let idx = updated.pinnedFeedPostIDs.firstIndex(of: postID) {
+            updated.pinnedFeedPostIDs.remove(at: idx)
+        } else {
+            updated.pinnedFeedPostIDs.insert(postID, at: 0)
+        }
+        updateTrip(updated)
+    }
+
+    /// Whether an `ExpenseLocation` is already saved in the trip's `sharedMapPlaces`.
+    func isFeedLocationBookmarked(_ location: ExpenseLocation, in tripID: Trip.ID) -> Bool {
+        guard let trip = trip(tripID) else { return false }
+        let key = Self.savedMapKey(for: location)
+        return trip.sharedMapPlaces.contains { $0.key == key || $0.name.caseInsensitiveCompare(location.name) == .orderedSame }
+    }
+
+    /// Toggles an `ExpenseLocation` in the trip's `sharedMapPlaces` wishlist.
+    @discardableResult
+    func toggleBookmarkFeedLocation(_ location: ExpenseLocation, in tripID: Trip.ID) -> Bool {
+        guard var updated = trip(tripID) else { return false }
+        let key = Self.savedMapKey(for: location)
+        if let idx = updated.sharedMapPlaces.firstIndex(where: { $0.key == key || $0.name.caseInsensitiveCompare(location.name) == .orderedSame }) {
+            updated.sharedMapPlaces.remove(at: idx)
+            updateTrip(updated)
+            return false
+        } else {
+            let saved = SavedMapPlace(
+                key: key,
+                name: location.name,
+                latitude: location.latitude,
+                longitude: location.longitude,
+                address: location.address,
+                category: MapCategory.search.rawValue
+            )
+            updated.sharedMapPlaces.append(saved)
+            updateTrip(updated)
+            return true
+        }
+    }
+
+    private static func savedMapKey(for location: ExpenseLocation) -> String {
+        "\(location.name)@\(String(format: "%.4f,%.4f", location.latitude, location.longitude))"
+    }
+
+    /// Shares an existing trip expense to the Trip Feed as a rich snapshot post.
+    func shareExpenseToFeed(_ expense: Expense, note: String = "", in tripID: Trip.ID) async throws {
+        guard let trip = trip(tripID) else { return }
+        let payer = trip.members.first { $0.id == expense.payerID }
+        let payerName = payer?.name.isEmpty == false ? payer!.name : (expense.payerID == currentUser.id ? "You" : "Tripmate")
+        let participantCount = max(1, expense.shares.isEmpty ? expense.participantIDs.count : expense.shares.filter { $0.value > 0.005 }.count)
+        let snapshot = FeedExpenseSnapshot(
+            expenseID: expense.id,
+            title: expense.title,
+            amountText: money(expense.amount, trip.currencyCode),
+            payerName: payerName,
+            participantCount: participantCount,
+            itemCount: expense.items.count
+        )
+        let body = FeedPost.composeBody(caption: note, expense: snapshot)
+        let post = FeedPost(
+            authorID: currentUser.id,
+            authorName: currentUser.name,
+            text: body,
+            locationName: expense.location?.name,
+            location: expense.location
+        )
+        try await addFeedPost(post, to: tripID)
+    }
+
     /// Applies `change` to the post locally (instant UI), then patches the row's
     /// comments/reactions on the server; a failed patch reloads the feed to resync.
     private func mutateFeedPost(_ postID: FeedPost.ID, in tripID: Trip.ID, change: (inout FeedPost) -> Void) {
@@ -702,18 +916,188 @@ extension TripStore {
 
 // MARK: - Feed views
 
-/// The Feed tab of a trip: a composer for new posts (text + up to 4 photos) followed by
-/// the group's posts, newest first. Loaded on demand from `trip_feed_posts` the first
-/// time the tab opens, with pull-style refresh via the reload button.
+/// Filter modes for the Trip Feed tab: stream of all posts, shared 3-column photo
+/// album, location-tagged posts, or pinned logistics/polls/shared expenses.
+enum TripFeedFilter: String, CaseIterable, Identifiable {
+    case all, photos, places, highlights
+    var id: Self { self }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .all: "All"
+        case .photos: "Photo Album"
+        case .places: "Places"
+        case .highlights: "Polls & Info"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .all: "rectangle.stack"
+        case .photos: "photo.on.rectangle"
+        case .places: "mappin.and.ellipse"
+        case .highlights: "pin.fill"
+        }
+    }
+}
+
+/// One photo tile in the Shared Trip Photo Album grid.
+private struct FeedAlbumPhotoItem: Identifiable {
+    let postID: FeedPost.ID
+    let photoIndex: Int
+    let path: String
+    let allPathsInPost: [String]
+    let authorName: String
+    let locationName: String?
+    let caption: String
+    let date: Date
+
+    var id: String { "\(postID.uuidString)-\(photoIndex)" }
+}
+
+/// Full-screen lightbox target for inspecting, zooming, and sharing feed photos.
+private struct FeedLightboxPresentation: Identifiable {
+    let id = UUID()
+    let paths: [String]
+    let initialIndex: Int
+    let authorName: String
+    let locationName: String?
+    let caption: String
+    let date: Date
+}
+
+/// Pre-filled expense request triggered from a location pill on a feed post.
+private struct FeedLocationExpenseDraft: Identifiable {
+    let id = UUID()
+    let title: String
+    let location: ExpenseLocation?
+}
+
+/// Suggested place derived from the trip's own itinerary stops, expenses, or saved map places.
+struct FeedSuggestedPlace: Identifiable, Equatable {
+    var name: String
+    var subtitle: String
+    var location: ExpenseLocation?
+
+    var id: String { "\(name.lowercased())|\(subtitle.lowercased())" }
+}
+
+extension Trip {
+    /// Collects unique place suggestions from this trip's itinerary stops, logged
+    /// expenses, and bookmarked map places so tagging a feed post takes one tap.
+    var feedSuggestedPlaces: [FeedSuggestedPlace] {
+        var results: [FeedSuggestedPlace] = []
+        var seen: Set<String> = []
+
+        if let itinerary {
+            for (dayIndex, day) in itinerary.days.enumerated() {
+                for stop in day.stops {
+                    let trimmed = stop.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+                    let loc: ExpenseLocation? = stop.latitude.flatMap { lat in
+                        stop.longitude.map { lon in
+                            ExpenseLocation(name: trimmed, address: stop.address ?? stop.area, latitude: lat, longitude: lon)
+                        }
+                    }
+                    results.append(FeedSuggestedPlace(
+                        name: trimmed,
+                        subtitle: stop.address ?? "Day \(dayIndex + 1) itinerary stop",
+                        location: loc
+                    ))
+                }
+            }
+        }
+
+        for expense in expenses {
+            if let loc = expense.location {
+                let trimmed = loc.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+                results.append(FeedSuggestedPlace(
+                    name: trimmed,
+                    subtitle: loc.address ?? "From trip expense",
+                    location: loc
+                ))
+            }
+        }
+
+        for place in sharedMapPlaces {
+            let trimmed = place.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            results.append(FeedSuggestedPlace(
+                name: trimmed,
+                subtitle: place.address ?? "Saved on trip map",
+                location: ExpenseLocation(
+                    name: trimmed,
+                    address: place.address,
+                    latitude: place.latitude,
+                    longitude: place.longitude
+                )
+            ))
+        }
+
+        return results
+    }
+}
+
+/// The Feed tab of a trip: a composer for new posts (text, up to 4 photos, quick group
+/// polls, and 1-tap itinerary location tags), a filter bar (`All`, `Photo Album`,
+/// `Places`, `Polls & Info`), pinned posts, and the group's posts.
 struct TripFeedView: View {
     @Environment(TripStore.self) private var store
     let tripID: Trip.ID
 
+    @State private var filter: TripFeedFilter = .all
     @State private var loadError: String?
     @State private var isReloading = false
     @State private var olderPostsError: String?
+    @State private var lightbox: FeedLightboxPresentation?
 
     private var posts: [FeedPost] { store.feedPosts(for: tripID) }
+
+    /// Sorts pinned posts to the top while preserving chronological order within pinned
+    /// and unpinned groups.
+    private var orderedPosts: [FeedPost] {
+        let pinnedIDs = Set(store.trip(tripID)?.pinnedFeedPostIDs ?? [])
+        guard !pinnedIDs.isEmpty else { return posts }
+        let pinned = posts.filter { pinnedIDs.contains($0.id) }
+        let unpinned = posts.filter { !pinnedIDs.contains($0.id) }
+        return pinned + unpinned
+    }
+
+    private var filteredPosts: [FeedPost] {
+        let pinnedIDs = Set(store.trip(tripID)?.pinnedFeedPostIDs ?? [])
+        switch filter {
+        case .all:
+            return orderedPosts
+        case .photos:
+            return orderedPosts.filter { !$0.photoPaths.isEmpty }
+        case .places:
+            return orderedPosts.filter { ($0.locationName?.isEmpty == false) || $0.location != nil }
+        case .highlights:
+            return orderedPosts.filter { post in
+                let parsed = post.parsedContent
+                return pinnedIDs.contains(post.id) || parsed.poll != nil || parsed.expense != nil
+            }
+        }
+    }
+
+    private var albumPhotos: [FeedAlbumPhotoItem] {
+        posts.flatMap { post in
+            let parsed = post.parsedContent
+            return post.photoPaths.enumerated().map { index, path in
+                FeedAlbumPhotoItem(
+                    postID: post.id,
+                    photoIndex: index,
+                    path: path,
+                    allPathsInPost: post.photoPaths,
+                    authorName: post.authorName.isEmpty ? "Member" : post.authorName,
+                    locationName: post.locationName,
+                    caption: parsed.caption,
+                    date: post.date
+                )
+            }
+        }
+    }
 
     var body: some View {
         FeedComposerCard(tripID: tripID)
@@ -739,31 +1123,31 @@ struct TripFeedView: View {
                 ContentUnavailableView(
                     "No posts yet",
                     systemImage: "photo.on.rectangle.angled",
-                    description: Text("Share a photo or a moment from the trip — everyone on the trip will see it.")
+                    description: Text("Share photos, tag a stop from your itinerary, or post a quick poll for the group.")
                 )
                 .frame(maxWidth: .infinity)
             }
         } else {
-            HStack {
-                Spacer()
-                Button {
-                    Task { await reload() }
-                } label: {
-                    if isReloading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                            .font(.app(.caption, .semibold))
-                            .foregroundStyle(.secondary)
-                    }
+            feedFilterBar
+
+            if filter == .photos {
+                photoAlbumBentoGrid
+            } else if filteredPosts.isEmpty {
+                TripCard(title: "Trip Feed", icon: filter.icon) {
+                    ContentUnavailableView(
+                        "No matching posts",
+                        systemImage: filter.icon,
+                        description: Text("Switch filters or share a new post above.")
+                    )
+                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.plain)
-            }
-            // Lazy so long feeds build post cards (and kick off their photo loads)
-            // only as they scroll into view. Spacing matches the enclosing detail VStack.
-            LazyVStack(spacing: Theme.Space.section) {
-                ForEach(posts) { post in
-                    FeedPostCard(tripID: tripID, post: post)
+            } else {
+                LazyVStack(spacing: Theme.Space.section) {
+                    ForEach(filteredPosts) { post in
+                        FeedPostCard(tripID: tripID, post: post) { initialIndex in
+                            openLightbox(for: post, initialIndex: initialIndex)
+                        }
+                    }
                 }
             }
         }
@@ -789,6 +1173,138 @@ struct TripFeedView: View {
         // `task` (not onAppear+Task) so leaving the tab cancels an in-flight load.
         Color.clear.frame(height: 0)
             .task { if !store.hasLoadedFeed(for: tripID) { await reload() } }
+            .fullScreenCover(item: $lightbox) { presentation in
+                FeedPhotoLightboxView(presentation: presentation)
+            }
+    }
+
+    private var feedFilterBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(TripFeedFilter.allCases) { item in
+                        Button {
+                            withAnimation(.snappy) { filter = item }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: item.icon)
+                                    .font(.app(.caption2, .bold))
+                                Text(item.title)
+                                    .font(.app(.caption, .semibold))
+                                if item == .photos && !albumPhotos.isEmpty {
+                                    Text(verbatim: "\(albumPhotos.count)")
+                                        .font(.app(.caption2, .bold))
+                                        .opacity(0.85)
+                                }
+                            }
+                            .foregroundStyle(filter == item ? Theme.onAccent : Theme.ink)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                filter == item ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.surface),
+                                in: .capsule
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Spacer(minLength: 4)
+            Button {
+                Task { await reload() }
+            } label: {
+                if isReloading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.app(.caption, .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                        .background(Theme.surface, in: .circle)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Refresh feed")
+        }
+    }
+
+    /// 3-column Shared Trip Photo Album Bento Grid aggregating every uploaded feed photo.
+    @ViewBuilder
+    private var photoAlbumBentoGrid: some View {
+        let items = albumPhotos
+        if items.isEmpty {
+            TripCard(title: "Photo Album", icon: "photo.on.rectangle") {
+                ContentUnavailableView(
+                    "No trip photos yet",
+                    systemImage: "photo.badge.plus",
+                    description: Text("Photos shared in the feed appear here as a shared album for the whole trip.")
+                )
+                .frame(maxWidth: .infinity)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Shared Trip Album (\(items.count))", systemImage: "photo.stack.fill")
+                        .font(Theme.Typography.rowTitle)
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Text("Tap any photo to zoom or save")
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                let columns = [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8)
+                ]
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(items) { item in
+                        Button {
+                            lightbox = FeedLightboxPresentation(
+                                paths: item.allPathsInPost,
+                                initialIndex: item.photoIndex,
+                                authorName: item.authorName,
+                                locationName: item.locationName,
+                                caption: item.caption,
+                                date: item.date
+                            )
+                        } label: {
+                            FeedPhotoView(path: item.path)
+                                .frame(height: 112)
+                                .frame(maxWidth: .infinity)
+                                .clipShape(.rect(cornerRadius: 14))
+                                .overlay(alignment: .bottomLeading) {
+                                    if let loc = item.locationName, !loc.isEmpty {
+                                        Text(verbatim: loc)
+                                            .font(.app(.caption2, .semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(.black.opacity(0.55), in: .capsule)
+                                            .padding(6)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(14)
+            .readableSurface(cornerRadius: Theme.cardRadius)
+        }
+    }
+
+    private func openLightbox(for post: FeedPost, initialIndex: Int) {
+        let parsed = post.parsedContent
+        lightbox = FeedLightboxPresentation(
+            paths: post.photoPaths,
+            initialIndex: initialIndex,
+            authorName: post.authorName.isEmpty ? "Member" : post.authorName,
+            locationName: post.locationName,
+            caption: parsed.caption,
+            date: post.date
+        )
     }
 
     private func reload() async {
@@ -817,19 +1333,41 @@ private struct FeedComposerCard: View {
     @State private var locationName: String?
     @State private var selectedLocation: ExpenseLocation?
     @State private var showLocationPicker = false
+    @State private var isCreatingPoll = false
+    @State private var pollOptions: [String] = ["", ""]
     @State private var isPosting = false
     @State private var postError: String?
 
+    private var validPoll: FeedPoll? {
+        guard isCreatingPoll else { return nil }
+        let cleaned = pollOptions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return cleaned.count >= 2 ? FeedPoll(options: cleaned) : nil
+    }
+
     private var canPost: Bool {
-        !isPosting && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !previews.isEmpty)
+        guard !isPosting else { return false }
+        if isCreatingPoll && validPoll == nil { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !previews.isEmpty
+            || validPoll != nil
+    }
+
+    private var suggestedPlaces: [FeedSuggestedPlace] {
+        Array((store.trip(tripID)?.feedSuggestedPlaces ?? []).prefix(5))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 AvatarView(person: store.currentUser, imageData: store.profileImageData, size: 34)
-                TextField("Share a moment from the trip…", text: $text, axis: .vertical)
+                TextField(isCreatingPoll ? "Ask the group a question…" : "Share a moment from the trip…", text: $text, axis: .vertical)
                     .lineLimit(1...4)
+            }
+
+            if isCreatingPoll {
+                pollComposerSection
             }
 
             if !previews.isEmpty {
@@ -866,6 +1404,7 @@ private struct FeedComposerCard: View {
                         .lineLimit(1)
                     Button {
                         self.locationName = nil
+                        self.selectedLocation = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(Theme.Typography.metadata)
@@ -876,13 +1415,40 @@ private struct FeedComposerCard: View {
                 .foregroundStyle(Theme.accent)
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 .background(Theme.accent.opacity(0.12), in: .capsule)
+            } else if !suggestedPlaces.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Trip stops:")
+                            .font(.app(.caption2, .semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                        ForEach(suggestedPlaces) { place in
+                            Button {
+                                locationName = place.name
+                                selectedLocation = place.location
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "mappin")
+                                        .font(.app(.caption2))
+                                    Text(verbatim: place.name)
+                                        .font(.app(.caption2, .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Theme.ink)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Theme.fieldBackground, in: .capsule)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
 
             if let postError {
                 Text(verbatim: postError).font(Theme.Typography.metadata).foregroundStyle(Theme.negative)
             }
 
-            HStack {
+            HStack(spacing: 12) {
                 PhotosPicker(selection: $picks, maxSelectionCount: 4, matching: .images) {
                     Label("Photos", systemImage: "photo.badge.plus")
                         .font(Theme.Typography.rowTitle)
@@ -890,10 +1456,19 @@ private struct FeedComposerCard: View {
                 Button {
                     showLocationPicker = true
                 } label: {
-                    Label("Location", systemImage: "mappin.and.ellipse")
+                    Label("Place", systemImage: "mappin.and.ellipse")
                         .font(Theme.Typography.rowTitle)
                 }
-                .padding(.leading, 12)
+                Button {
+                    withAnimation(.snappy) {
+                        isCreatingPoll.toggle()
+                        if !isCreatingPoll { pollOptions = ["", ""] }
+                    }
+                } label: {
+                    Label("Poll", systemImage: isCreatingPoll ? "chart.bar.doc.horizontal.fill" : "chart.bar.doc.horizontal")
+                        .font(Theme.Typography.rowTitle)
+                        .foregroundStyle(isCreatingPoll ? Theme.accent : .primary)
+                }
                 Spacer()
                 Button {
                     Task { await submit() }
@@ -916,8 +1491,64 @@ private struct FeedComposerCard: View {
             Task { await loadPreviews(newPicks) }
         }
         .sheet(isPresented: $showLocationPicker) {
-            FeedLocationPicker(locationName: $locationName, location: $selectedLocation)
+            FeedLocationPicker(
+                tripID: tripID,
+                locationName: $locationName,
+                location: $selectedLocation
+            )
         }
+    }
+
+    private var pollComposerSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Group Poll (choose 2–4 options)", systemImage: "chart.bar.doc.horizontal")
+                    .font(.app(.caption, .bold))
+                    .foregroundStyle(Theme.accent)
+                Spacer()
+                Button("Remove") {
+                    withAnimation(.snappy) {
+                        isCreatingPoll = false
+                        pollOptions = ["", ""]
+                    }
+                }
+                .font(.app(.caption, .semibold))
+                .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+            }
+
+            ForEach(pollOptions.indices, id: \.self) { index in
+                HStack(spacing: 8) {
+                    TextField("Option \(index + 1)", text: $pollOptions[index])
+                        .font(Theme.Typography.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Theme.fieldBackground, in: .rect(cornerRadius: 10))
+                    if pollOptions.count > 2 {
+                        Button {
+                            pollOptions.remove(at: index)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if pollOptions.count < 4 {
+                Button {
+                    withAnimation(.snappy) { pollOptions.append("") }
+                } label: {
+                    Label("Add option", systemImage: "plus.circle.fill")
+                        .font(.app(.caption, .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(Theme.fieldBackground.opacity(0.55), in: .rect(cornerRadius: 14))
     }
 
     private func loadPreviews(_ items: [PhotosPickerItem]) async {
@@ -965,11 +1596,12 @@ private struct FeedComposerCard: View {
             }
         }
 
+        let composedBody = FeedPost.composeBody(caption: text, poll: validPoll)
         let post = FeedPost(
             id: postID,
             authorID: store.currentUser.id,
             authorName: store.currentUser.name,
-            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            text: composedBody,
             photoPaths: paths,
             locationName: locationName,
             location: selectedLocation
@@ -985,18 +1617,33 @@ private struct FeedComposerCard: View {
         previews = []
         locationName = nil
         selectedLocation = nil
+        isCreatingPoll = false
+        pollOptions = ["", ""]
     }
 }
 
-/// Sheet for tagging a post with a place: MapKit autocomplete over the typed query, with
-/// the raw text usable as-is (so places MapKit doesn't know can still be tagged).
+/// Sheet for tagging a post with a place: offers 1-tap suggestions from the trip's own
+/// itinerary stops, logged expenses, and bookmarked map places, followed by MapKit
+/// autocomplete over the typed query.
 private struct FeedLocationPicker: View {
+    @Environment(TripStore.self) private var store
+    var tripID: Trip.ID? = nil
     @Binding var locationName: String?
     @Binding var location: ExpenseLocation?
     @Environment(\.dismiss) private var dismiss
 
     @State private var query = ""
     @State private var completer = LocationCompleter()
+
+    private var tripSuggestions: [FeedSuggestedPlace] {
+        guard let tripID, let trip = store.trip(tripID) else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trip.feedSuggestedPlaces }
+        return trip.feedSuggestedPlaces.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmed)
+                || $0.subtitle.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -1012,19 +1659,47 @@ private struct FeedLocationPicker: View {
                         }
                     }
                 }
-                ForEach(completer.results, id: \.self) { completion in
-                    Button {
-                        Task { await choose(completion) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: completion.title).font(Theme.Typography.rowTitle)
-                            if !completion.subtitle.isEmpty {
-                                Text(verbatim: completion.subtitle)
-                                    .font(Theme.Typography.metadata).foregroundStyle(.secondary)
+                if !tripSuggestions.isEmpty {
+                    Section("From your trip") {
+                        ForEach(tripSuggestions) { suggestion in
+                            Button {
+                                locationName = suggestion.name
+                                location = suggestion.location
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "mappin.circle.fill")
+                                        .foregroundStyle(Theme.accent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: suggestion.name)
+                                            .font(Theme.Typography.rowTitle)
+                                        Text(verbatim: suggestion.subtitle)
+                                            .font(Theme.Typography.metadata)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .buttonStyle(.plain)
+                }
+                if !completer.results.isEmpty {
+                    Section("Search results") {
+                        ForEach(completer.results, id: \.self) { completion in
+                            Button {
+                                Task { await choose(completion) }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: completion.title).font(Theme.Typography.rowTitle)
+                                    if !completion.subtitle.isEmpty {
+                                        Text(verbatim: completion.subtitle)
+                                            .font(Theme.Typography.metadata).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
             .searchable(text: $query, prompt: "Search for a place")
@@ -1101,12 +1776,14 @@ private final class LocationCompleter: NSObject, @preconcurrency MKLocalSearchCo
     }
 }
 
-/// One post in the trip feed: author header, text, photos, emoji reaction bar, and
-/// comments with an inline reply field.
+/// One post in the trip feed: author header, pinned badge, interactive location pill,
+/// text, 2×2 Bento photo grid, interactive poll or shared expense card, decluttered
+/// emoji reaction bar with "who reacted" inspection, and comments.
 private struct FeedPostCard: View {
     @Environment(TripStore.self) private var store
     let tripID: Trip.ID
     let post: FeedPost
+    var onSelectPhoto: (Int) -> Void = { _ in }
 
     @State private var newComment = ""
     @State private var editingCommentID: ExpenseComment.ID?
@@ -1116,6 +1793,8 @@ private struct FeedPostCard: View {
     @State private var editedLocation: String?
     @State private var editedExactLocation: ExpenseLocation?
     @State private var showEditLocationPicker = false
+    @State private var showReactionPicker = false
+    @State private var expenseAtLocationDraft: FeedLocationExpenseDraft?
     @State private var reportTarget: ModerationTarget?
     @State private var blockUserID: UUID?
     @State private var moderationError: String?
@@ -1127,16 +1806,39 @@ private struct FeedPostCard: View {
             ?? Person(id: post.authorID, name: post.authorName.isEmpty ? "Member" : post.authorName, color: .gray)
     }
 
+    private var parsedContent: FeedParsedContent { post.parsedContent }
+    private var isPinned: Bool { store.isFeedPostPinned(post.id, in: tripID) }
+
     var body: some View {
+        let parsed = parsedContent
         VStack(alignment: .leading, spacing: 12) {
+            if isPinned {
+                HStack(spacing: 5) {
+                    Image(systemName: "pin.fill")
+                        .font(.app(.caption2, .bold))
+                    Text("PINNED LOGISTICS")
+                        .font(.app(.caption2, .bold))
+                        .tracking(0.6)
+                }
+                .foregroundStyle(Theme.accent)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Theme.accent.opacity(0.12), in: .capsule)
+            }
             header
             if isEditingPost {
                 postEditor
-            } else if !post.text.isEmpty {
-                Text(verbatim: post.text).font(Theme.Typography.secondary)
+            } else if !parsed.caption.isEmpty {
+                Text(verbatim: parsed.caption).font(Theme.Typography.secondary)
+            }
+            if let poll = parsed.poll {
+                pollCard(poll)
+            }
+            if let expenseSnapshot = parsed.expense {
+                sharedExpenseCard(expenseSnapshot)
             }
             if !post.photoPaths.isEmpty {
-                photosRow
+                photosBentoGrid
             }
             reactionBar
             if !post.comments.isEmpty {
@@ -1150,6 +1852,14 @@ private struct FeedPostCard: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .readableSurface(cornerRadius: Theme.cardRadius)
+        .sheet(item: $expenseAtLocationDraft) { draft in
+            AddExpenseView(
+                tripID: tripID,
+                prefillTitle: draft.title,
+                prefillLocation: draft.location,
+                startWithFullSplit: true
+            )
+        }
         .sheet(item: $reportTarget) { target in
             ReportContentView(target: target)
         }
@@ -1185,24 +1895,27 @@ private struct FeedPostCard: View {
     private var header: some View {
         HStack(spacing: 10) {
             AvatarView(person: author, size: 34)
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: author.name).font(Theme.Typography.rowTitle)
                 Text(post.date.formatted(.relative(presentation: .named)))
                     .font(Theme.Typography.metadata).foregroundStyle(.secondary)
                 if let location = post.locationName, !location.isEmpty {
-                    HStack(spacing: 3) {
-                        Image(systemName: "mappin.and.ellipse").font(.app(.caption2))
-                        Text(verbatim: location).font(Theme.Typography.metadata).lineLimit(1)
-                    }
-                    .foregroundStyle(Theme.accent)
+                    interactiveLocationPill(location)
                 }
             }
             Spacer()
             Menu {
+                Button {
+                    withAnimation(.snappy) {
+                        store.togglePinnedFeedPost(post.id, in: tripID)
+                    }
+                } label: {
+                    Label(isPinned ? "Unpin from top" : "Pin to top", systemImage: isPinned ? "pin.slash" : "pin")
+                }
                 if let trip = store.trip(tripID) {
                     if post.authorID == store.currentUser.id {
                         Button {
-                            editedPostText = post.text
+                            editedPostText = parsedContent.caption
                             editedLocation = post.locationName
                             editedExactLocation = post.location
                             isEditingPost = true
@@ -1237,6 +1950,196 @@ private struct FeedPostCard: View {
                     .frame(width: 30, height: 30)
                     .contentShape(.rect)
             }
+        }
+    }
+
+    private func interactiveLocationPill(_ locationName: String) -> some View {
+        Menu {
+            Button {
+                expenseAtLocationDraft = FeedLocationExpenseDraft(
+                    title: locationName,
+                    location: post.location
+                )
+            } label: {
+                Label("Log expense at this place", systemImage: "plus.circle")
+            }
+
+            if let exact = post.location {
+                let isSaved = store.isFeedLocationBookmarked(exact, in: tripID)
+                Button {
+                    store.toggleBookmarkFeedLocation(exact, in: tripID)
+                } label: {
+                    Label(isSaved ? "Remove from trip map" : "Save to trip map",
+                          systemImage: isSaved ? "bookmark.slash" : "bookmark")
+                }
+                Button {
+                    let item = MKMapItem(
+                        location: CLLocation(latitude: exact.latitude, longitude: exact.longitude),
+                        address: nil
+                    )
+                    item.name = exact.name
+                    item.openInMaps()
+                } label: {
+                    Label("Open in Apple Maps", systemImage: "map")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "mappin.and.ellipse").font(.app(.caption2, .bold))
+                Text(verbatim: locationName).font(Theme.Typography.metadata).lineLimit(1)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Theme.accent.opacity(0.10), in: .capsule)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Interactive Bento Poll Card rendered when a post carries a `FeedPoll`.
+    private func pollCard(_ poll: FeedPoll) -> some View {
+        let totalVotes = poll.options.indices.reduce(0) { sum, idx in
+            sum + (post.reactions[FeedPoll.reactionKey(for: idx)]?.count ?? 0)
+        }
+        let membersByID = Dictionary(
+            (store.trip(tripID)?.members ?? []).map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Group Poll", systemImage: "chart.bar.doc.horizontal.fill")
+                    .font(.app(.caption, .bold))
+                    .foregroundStyle(Theme.accent)
+                Spacer()
+                Text("\(totalVotes) vote\(totalVotes == 1 ? "" : "s") · Tap to vote")
+                    .font(.app(.caption2, .semibold))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+
+            ForEach(Array(poll.options.enumerated()), id: \.offset) { idx, option in
+                let key = FeedPoll.reactionKey(for: idx)
+                let voters = post.reactions[key] ?? []
+                let myVote = voters.contains(store.currentUser.id)
+                let fraction = totalVotes > 0 ? Double(voters.count) / Double(totalVotes) : 0
+                let voterNames = voters.compactMap { id -> String? in
+                    if id == store.currentUser.id { return String(localized: "You") }
+                    return membersByID[id]
+                }
+
+                Button {
+                    withAnimation(.snappy) {
+                        store.toggleFeedPollVote(
+                            optionIndex: idx,
+                            optionCount: poll.options.count,
+                            on: post.id,
+                            in: tripID
+                        )
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Image(systemName: myVote ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(myVote ? Theme.accent : .secondary)
+                            Text(verbatim: option)
+                                .font(Theme.Typography.rowTitle)
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if totalVotes > 0 {
+                                Text(verbatim: "\(Int((fraction * 100).rounded()))% (\(voters.count))")
+                                    .font(.app(.caption, .bold))
+                                    .foregroundStyle(myVote ? Theme.accent : Theme.textSecondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                        MeterBar(
+                            fraction: fraction,
+                            colors: [myVote ? Theme.accent : Theme.textSecondary.opacity(0.45)],
+                            track: Theme.surface,
+                            height: 5
+                        )
+                        if !voterNames.isEmpty {
+                            Text(verbatim: voterNames.joined(separator: ", "))
+                                .font(.app(.caption2))
+                                .foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(10)
+                    .background(myVote ? Theme.accent.opacity(0.10) : Theme.fieldBackground, in: .rect(cornerRadius: 12))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(myVote ? Theme.accent : .clear, lineWidth: 1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(Theme.fieldBackground.opacity(0.45), in: .rect(cornerRadius: 16))
+    }
+
+    /// Rich Expense Snapshot Bento Card rendered when a post shares a trip expense.
+    @ViewBuilder
+    private func sharedExpenseCard(_ snapshot: FeedExpenseSnapshot) -> some View {
+        let liveExpense = store.trip(tripID)?.expenses.first { $0.id == snapshot.expenseID }
+        let cardContent = HStack(spacing: 12) {
+            Image(systemName: "doc.text.fill")
+                .font(.app(.title3, .bold))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 40, height: 40)
+                .background(Theme.accentPastel, in: .circle)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: snapshot.title)
+                    .font(Theme.Typography.rowTitle)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Text("Paid by \(snapshot.payerName) · Split \(snapshot.participantCount) way\(snapshot.participantCount == 1 ? "" : "s")")
+                    .font(Theme.Typography.metadata)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(verbatim: snapshot.amountText)
+                    .font(.app(.subheadline, .bold))
+                    .foregroundStyle(Theme.ink)
+                    .monospacedDigit()
+                if snapshot.itemCount > 0 {
+                    Text("\(snapshot.itemCount) items")
+                        .font(.app(.caption2, .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+
+            if liveExpense != nil {
+                Image(systemName: "chevron.right")
+                    .font(.app(.caption2, .bold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(Theme.fieldBackground.opacity(0.65), in: .rect(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Theme.separator.opacity(0.6), lineWidth: 0.5)
+        }
+
+        if let liveExpense {
+            NavigationLink {
+                ExpenseDetailView(tripID: tripID, expense: liveExpense)
+                    .toolbar(.visible, for: .navigationBar)
+            } label: {
+                cardContent
+            }
+            .buttonStyle(.plain)
+        } else {
+            cardContent
         }
     }
 
@@ -1295,18 +2198,24 @@ private struct FeedPostCard: View {
             }
         }
         .sheet(isPresented: $showEditLocationPicker) {
-            FeedLocationPicker(locationName: $editedLocation, location: $editedExactLocation)
+            FeedLocationPicker(tripID: tripID, locationName: $editedLocation, location: $editedExactLocation)
         }
     }
 
     private func savePostEdit() {
         let trimmed = editedPostText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !post.photoPaths.isEmpty else { return }
-        if trimmed != post.text || editedLocation != post.locationName || editedExactLocation != post.location {
+        let currentParsed = parsedContent
+        let newBody = FeedPost.composeBody(
+            caption: trimmed,
+            poll: currentParsed.poll,
+            expense: currentParsed.expense
+        )
+        guard !newBody.isEmpty || !post.photoPaths.isEmpty else { return }
+        if newBody != post.text || editedLocation != post.locationName || editedExactLocation != post.location {
             store.editFeedPost(
                 post.id,
                 in: tripID,
-                text: trimmed,
+                text: newBody,
                 locationName: editedLocation,
                 location: editedExactLocation
             )
@@ -1314,26 +2223,80 @@ private struct FeedPostCard: View {
         isEditingPost = false
     }
 
-    private var photosRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    /// Bento photo collage:
+    /// - 1 photo: Full-width rounded card (210pt tall).
+    /// - 2 photos: 2-column side-by-side Bento split (150pt tall).
+    /// - 3 or 4 photos: 2×2 Bento photo grid.
+    /// Tapping any photo opens the full-screen zoomable lightbox.
+    @ViewBuilder
+    private var photosBentoGrid: some View {
+        let paths = post.photoPaths
+        if paths.count == 1 {
+            photoTile(index: 0, height: 210)
+        } else if paths.count == 2 {
             HStack(spacing: 8) {
-                ForEach(post.photoPaths, id: \.self) { path in
-                    FeedPhotoView(path: path)
-                        .frame(
-                            width: post.photoPaths.count == 1 ? 260 : 180,
-                            height: post.photoPaths.count == 1 ? 260 : 180
-                        )
-                        .clipShape(.rect(cornerRadius: 14))
+                photoTile(index: 0, height: 156)
+                photoTile(index: 1, height: 156)
+            }
+        } else if paths.count == 3 {
+            HStack(spacing: 8) {
+                photoTile(index: 0, height: 196)
+                VStack(spacing: 8) {
+                    photoTile(index: 1, height: 94)
+                    photoTile(index: 2, height: 94)
+                }
+            }
+        } else {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    photoTile(index: 0, height: 124)
+                    photoTile(index: 1, height: 124)
+                }
+                HStack(spacing: 8) {
+                    photoTile(index: 2, height: 124)
+                    photoTile(index: 3, height: 124)
                 }
             }
         }
     }
 
+    private func photoTile(index: Int, height: CGFloat) -> some View {
+        Button {
+            onSelectPhoto(index)
+        } label: {
+            FeedPhotoView(path: post.photoPaths[index])
+                .frame(height: height)
+                .frame(maxWidth: .infinity)
+                .clipShape(.rect(cornerRadius: 14))
+                .contentShape(.rect(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Decluttered reaction bar: only emojis with at least 1 reaction are shown by
+    /// default, alongside a compact `+` emoji trigger. Long-pressing a reaction pill
+    /// reveals which tripmates reacted.
     private var reactionBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let activeEmojis = Self.quickEmojis.filter { !(post.reactions[$0] ?? []).isEmpty }
+        let visibleEmojis = showReactionPicker || activeEmojis.isEmpty ? Self.quickEmojis : activeEmojis
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Self.quickEmojis, id: \.self) { emoji in
+                ForEach(visibleEmojis, id: \.self) { emoji in
                     reactionChip(emoji)
+                }
+                if !activeEmojis.isEmpty {
+                    Button {
+                        withAnimation(.snappy) { showReactionPicker.toggle() }
+                    } label: {
+                        Image(systemName: showReactionPicker ? "xmark" : "face.smiling")
+                            .font(.app(.caption, .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Theme.fieldBackground, in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showReactionPicker ? "Hide reaction picker" : "Add reaction")
                 }
             }
         }
@@ -1342,6 +2305,15 @@ private struct FeedPostCard: View {
     private func reactionChip(_ emoji: String) -> some View {
         let reactors = post.reactions[emoji] ?? []
         let mine = reactors.contains(store.currentUser.id)
+        let membersByID = Dictionary(
+            (store.trip(tripID)?.members ?? []).map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let reactorNames = reactors.map { id -> String in
+            if id == store.currentUser.id { return String(localized: "You") }
+            return membersByID[id] ?? String(localized: "Tripmate")
+        }
+
         return Button {
             store.toggleFeedReaction(emoji, on: post.id, in: tripID)
         } label: {
@@ -1363,6 +2335,16 @@ private struct FeedPostCard: View {
             )
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if !reactorNames.isEmpty {
+                Text(verbatim: "\(emoji) \(reactorNames.joined(separator: ", "))")
+            }
+            Button {
+                store.toggleFeedReaction(emoji, on: post.id, in: tripID)
+            } label: {
+                Label(mine ? "Remove \(emoji)" : "React with \(emoji)", systemImage: mine ? "minus.circle" : "plus.circle")
+            }
+        }
     }
 
     private func commentRow(_ comment: ExpenseComment) -> some View {
@@ -1500,5 +2482,150 @@ private struct FeedPhotoView: View {
                 }
             }
             .clipped()
+    }
+}
+
+/// Full-screen photo lightbox for feed posts and the shared trip photo album:
+/// supports swipe navigation across photos, pinch-to-zoom, double-tap reset, and
+/// saving/sharing the resolved image.
+private struct FeedPhotoLightboxView: View {
+    @Environment(\.dismiss) private var dismiss
+    let presentation: FeedLightboxPresentation
+
+    @State private var currentIndex: Int
+    @State private var scale: CGFloat = 1
+    @State private var savedNotice = false
+
+    init(presentation: FeedLightboxPresentation) {
+        self.presentation = presentation
+        _currentIndex = State(initialValue: min(max(0, presentation.initialIndex), max(0, presentation.paths.count - 1)))
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            TabView(selection: $currentIndex) {
+                ForEach(Array(presentation.paths.enumerated()), id: \.offset) { index, path in
+                    CachedStorageImage(path: path) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .scaledToFit()
+                                .scaleEffect(currentIndex == index ? scale : 1)
+                                .gesture(
+                                    MagnifyGesture()
+                                        .onChanged { value in
+                                            scale = min(max(1, value.magnification), 4)
+                                        }
+                                        .onEnded { _ in
+                                            withAnimation(.spring) {
+                                                if scale < 1.1 { scale = 1 }
+                                            }
+                                        }
+                                )
+                                .onTapGesture(count: 2) {
+                                    withAnimation(.snappy) {
+                                        scale = scale > 1 ? 1 : 2
+                                    }
+                                }
+                        case .loading:
+                            ProgressView().tint(.white)
+                        case .failure:
+                            Image(systemName: "photo")
+                                .font(.app(.largeTitle))
+                                .foregroundStyle(.white.opacity(0.6))
+                        }
+                    }
+                    .tag(index)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: presentation.paths.count > 1 ? .automatic : .never))
+            .onChange(of: currentIndex) { _, _ in scale = 1 }
+
+            VStack {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.app(.subheadline, .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(.white.opacity(0.18), in: .circle)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close photo viewer")
+
+                    Spacer()
+
+                    if presentation.paths.count > 1 {
+                        Text("\(currentIndex + 1) of \(presentation.paths.count)")
+                            .font(.app(.caption, .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.18), in: .capsule)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        Task { await saveCurrentPhotoToLibrary() }
+                    } label: {
+                        Label(savedNotice ? "Saved" : "Save", systemImage: savedNotice ? "checkmark" : "arrow.down.to.line")
+                            .font(.app(.caption, .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            .background(.white.opacity(0.18), in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+
+                Spacer()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(verbatim: presentation.authorName)
+                            .font(.app(.subheadline, .bold))
+                            .foregroundStyle(.white)
+                        if let locationName = presentation.locationName, !locationName.isEmpty {
+                            Text(verbatim: "· \(locationName)")
+                                .font(.app(.caption, .semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(presentation.date.formatted(date: .abbreviated, time: .omitted))
+                            .font(.app(.caption2))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    if !presentation.caption.isEmpty {
+                        Text(verbatim: presentation.caption)
+                            .font(.app(.footnote))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(3)
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.black.opacity(0.55), in: .rect(cornerRadius: 18))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
+        }
+    }
+
+    private func saveCurrentPhotoToLibrary() async {
+        guard presentation.paths.indices.contains(currentIndex) else { return }
+        let path = presentation.paths[currentIndex]
+        if let image = await ImageCache.shared.image(for: path) {
+            UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+            withAnimation(.snappy) { savedNotice = true }
+        }
     }
 }

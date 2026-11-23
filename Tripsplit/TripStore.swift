@@ -309,6 +309,11 @@ final class TripStore {
     /// trip/profile/media data from the prior account's caches.
     func purgeLocalData(for userID: UUID) async {
         OnboardingAnalytics.shared.purge(for: userID)
+        do {
+            try CommunityDraftLibrary(accountID: userID).purge()
+        } catch {
+            BackendSecurity.log("Community guide draft purge failed", error: error)
+        }
         UserDefaults.standard.removeObject(forKey: "tripsplit.lastVisitedTrip.\(userID.uuidString.lowercased())")
         cancelScheduledTripSaves()
         cancelPendingCacheWrite()

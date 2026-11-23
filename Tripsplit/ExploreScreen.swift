@@ -32,7 +32,13 @@ struct RecScreen: View {
     @State private var showExploreOnboarding = false
     @State private var showSettings = false
     @State private var showCommunitySubmission = false
-    @State private var communityTrips = CommunityTripsModel()
+    @Environment(CommunityTripsModel.self) private var communityTrips
+    @State private var showMyCommunityGuides = false
+    @State private var communityCatalog = CommunityGuideCatalog()
+    @State private var savedCommunityCache: [CommunityTripGuide] = []
+    @State private var savedCommunityLoadFailed = false
+    @State private var resolvedSavedCommunityRequest: SavedCommunityRequest?
+    @State private var communityGuideForImport: CommunityTripGuide?
     @State private var communityGuideBeingEdited: CommunityTripGuide?
     @State private var communityReportTarget: ModerationTarget?
     @State private var isCheckingCommunityGuide = false
@@ -82,6 +88,50 @@ struct RecScreen: View {
     @State private var showSignIn = false
 
     private var savedIDs: Set<String> { Set(store.userProfile.savedDestinationIDs) }
+    private struct CommunityDirectory: Hashable {}
+
+    private struct SavedCommunityRequest: Equatable {
+        let ids: [UUID]
+        let token: String?
+    }
+
+    private var savedCommunityRequest: SavedCommunityRequest {
+        .init(ids: store.userProfile.savedDestinationIDs.reversed().compactMap(CommunityTripGuide.guideID(fromBookmark:)),
+              token: auth.session?.accessToken)
+    }
+
+    private var savedCommunityGuides: [CommunityTripGuide] {
+        guard auth.isAuthenticated else { return [] }
+        return savedCommunityRequest.ids.compactMap { id in
+            let guide = communityTrips.guide(id) ?? savedCommunityCache.first { $0.id == id }
+            guard let guide, !store.blockedUserIDs.contains(guide.authorID) else { return nil }
+            return guide
+        }
+    }
+
+    private var communityRequest: CommunityGuideCatalog.Request? {
+        guard isSearching || isFiltering else { return nil }
+        return .init(
+            text: searchQuery,
+            accessToken: auth.session?.accessToken,
+            filters: .init(
+                days: tripLength.communityDays,
+                styles: selectedStyle?.tags.sorted() ?? [],
+                maxBudgetUSD: maxBudget < Self.budgetCap ? maxBudget : nil
+            )
+        )
+    }
+
+    private var matchingCommunityGuides: [CommunityTripGuide] {
+        guard communityCatalog.request == communityRequest else { return [] }
+        var guides = communityCatalog.guides.filter { matchesFilters($0.destination) }
+        switch sortOrder {
+        case .popular: guides.sort { $0.useCount > $1.useCount }
+        case .priceLowToHigh: guides.sort { $0.budgetUSD < $1.budgetUSD }
+        case .shortestFirst: guides.sort { $0.days < $1.days }
+        }
+        return guides
+    }
 
     private var searchQuery: String { searchText.trimmingCharacters(in: .whitespaces) }
     private var isSearching: Bool { !searchQuery.isEmpty }
@@ -231,13 +281,14 @@ struct RecScreen: View {
     }
 
     private var filteredDestinations: [Destination] {
-        let matches = Destination.popularFirst.filter { destination in
-            tripLength.matches(destination.days)
-                && (selectedContinent == nil || destination.continent == selectedContinent)
-                && (selectedStyle?.matches(destination) ?? true)
-                && (maxBudget >= Self.budgetCap || destination.budgetValue <= maxBudget)
-        }
-        return sortOrder.applied(to: matches)
+        sortOrder.applied(to: Destination.popularFirst.filter(matchesFilters))
+    }
+
+    private func matchesFilters(_ destination: Destination) -> Bool {
+        tripLength.matches(destination.days)
+            && (selectedContinent == nil || destination.continent == selectedContinent)
+            && (selectedStyle?.matches(destination) ?? true)
+            && (maxBudget >= Self.budgetCap || destination.budgetValue <= maxBudget)
     }
 
     /// Curated trips grouped by region, in `Destination.continents` display order.
@@ -312,17 +363,8 @@ struct RecScreen: View {
     private func perform(_ action: ExploreGatedAction, afterSignIn: Bool = false) {
         switch action {
         case .save(let id):
-            // Append rather than re-sort: the stored order is the save order, which is
-            // what "Because you saved …" reads to find the most recent one. The old
-            // `set.sorted()` threw that away and left the list alphabetical.
-            var ids = store.userProfile.savedDestinationIDs
-            if let existing = ids.firstIndex(of: id) {
-                ids.remove(at: existing)
-            } else {
-                ids.append(id)
-            }
             withAnimation(layoutAnimation) {
-                store.updateSavedPlaces(destinationIDs: ids)
+                store.toggleSavedGuide(id)
             }
             // Saving presents nothing, so onboarding can carry on immediately; the
             // other two cases resume when their screen closes.
@@ -334,14 +376,28 @@ struct RecScreen: View {
             createStarterTrip(plan)
         case .submitCommunityGuide:
             showCommunitySubmission = true
+        case .manageCommunityGuides:
+            showMyCommunityGuides = true
         case .startCommunityItinerary(let guideID, let plan):
             if afterSignIn {
-                verifyCommunityGuideForCopy(guideID, plan: plan)
-            } else if communityTrips.guides.contains(where: { $0.id == guideID }) {
+                verifyCommunityGuide(guideID, retrying: action) {
+                    createStarterTrip(plan, fromCommunityGuide: guideID)
+                }
+            } else if communityTrips.guide(guideID) != nil {
                 createStarterTrip(plan, fromCommunityGuide: guideID)
             }
+        case .addCommunityStops(let guideID):
+            guard let guide = communityTrips.guide(guideID) else {
+                onboarding.isPaused = false
+                return
+            }
+            if afterSignIn {
+                verifyCommunityGuide(guideID, retrying: action) { communityGuideForImport = guide }
+            } else {
+                communityGuideForImport = guide
+            }
         case .reportCommunityGuide(let guideID):
-            guard let guide = communityTrips.guides.first(where: { $0.id == guideID }),
+            guard let guide = communityTrips.guide(guideID),
                   guide.authorID != store.currentUser.id else { return }
             communityReportTarget = ModerationTarget(
                 contentType: "community_trip",
@@ -362,11 +418,12 @@ struct RecScreen: View {
         }
     }
 
-    private func verifyCommunityGuideForCopy(_ guideID: UUID, plan: StarterItineraryPlan) {
+    private func verifyCommunityGuide(
+        _ guideID: UUID, retrying action: ExploreGatedAction, onAvailable: @escaping () -> Void
+    ) {
         guard !isCheckingCommunityGuide, let token = auth.session?.accessToken else { return }
         let sourcePath = navigationPath
         let userID = TripStore.userID(fromJWT: token)
-        let retry = ExploreGatedAction.startCommunityItinerary(guideID: guideID, plan: plan)
         isCheckingCommunityGuide = true
         Task {
             defer { isCheckingCommunityGuide = false }
@@ -379,11 +436,11 @@ struct RecScreen: View {
                 guard navigationPath == sourcePath,
                       auth.session.flatMap({ TripStore.userID(fromJWT: $0.accessToken) }) == userID else { return }
                 guard store.currentUser.id == userID else {
-                    communityCopyRetry = retry
+                    communityCopyRetry = action
                     return
                 }
                 if visible {
-                    createStarterTrip(plan, fromCommunityGuide: guideID)
+                    onAvailable()
                 } else {
                     communityTrips.removeUnavailableGuide(guideID)
                     onboarding.isPaused = false
@@ -392,7 +449,7 @@ struct RecScreen: View {
                 guard navigationPath == sourcePath,
                       auth.isAuthenticated,
                       auth.session.flatMap({ TripStore.userID(fromJWT: $0.accessToken) }) == userID else { return }
-                communityCopyRetry = retry
+                communityCopyRetry = action
             }
         }
     }
@@ -460,6 +517,7 @@ struct RecScreen: View {
                             }
                         }
                         if !saved.isEmpty { savedGuidesSection }
+                        if auth.isAuthenticated && !savedCommunityRequest.ids.isEmpty { savedCommunitySection }
 
                         // The discovery half: search, filter chips, then the editorial page.
                         discoveryControls(showsHeading: true)
@@ -556,7 +614,7 @@ struct RecScreen: View {
                 ItineraryDetailView(tripID: tripID)
             }
             .navigationDestination(for: CommunityTripRoute.self) { route in
-                if let guide = communityTrips.guides.first(where: { $0.id == route.guideID }) {
+                if let guide = communityTrips.guide(route.guideID) {
                     communityGuideDetail(guide)
                 } else if isCheckingCommunityGuide {
                     ProgressView("Checking guide…")
@@ -570,11 +628,28 @@ struct RecScreen: View {
                     .navigationBarTitleDisplayMode(.inline)
                 }
             }
-            .sheet(item: $communityGuideBeingEdited) { guide in
-                CommunityTripSubmissionView(guide: guide) { draft, coverJPEG in
-                    try await communityTrips.update(draft, guideID: guide.id, coverJPEG: coverJPEG, using: store)
+            .navigationDestination(for: CommunityDirectory.self) { _ in
+                CommunityGuideBrowser(title: "Community guides") { guide in
+                    communityResult(guide)
                 }
-                .preferredColorScheme(colorScheme)
+            }
+            .sheet(item: $communityGuideForImport, onDismiss: { onboarding.isPaused = false }) { guide in
+                NavigationStack {
+                    CommunityStopPicker(guide: guide, onDone: { communityGuideForImport = nil })
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Cancel") { communityGuideForImport = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(item: $communityGuideBeingEdited) { guide in
+                if let ownerID = auth.communityAuthorID {
+                    CommunityTripSubmissionView(ownerID: ownerID, guide: guide) { draft, coverJPEG in
+                        try await communityTrips.update(draft, guideID: guide.id, coverJPEG: coverJPEG, using: store)
+                    }
+                    .preferredColorScheme(colorScheme)
+                }
             }
             .sheet(isPresented: $showCreateItinerary, onDismiss: {
                 itineraryPrefill = nil
@@ -594,11 +669,19 @@ struct RecScreen: View {
                 SettingsScreen()
                     .preferredColorScheme(colorScheme)
             }
-            .sheet(isPresented: $showCommunitySubmission) {
-                CommunityTripSubmissionView { draft, coverJPEG in
-                    try await communityTrips.publish(draft, coverJPEG: coverJPEG, using: store)
+            .sheet(isPresented: $showCommunitySubmission, onDismiss: { onboarding.isPaused = false }) {
+                if let ownerID = auth.communityAuthorID {
+                    CommunityTripSubmissionView(ownerID: ownerID) { draft, coverJPEG in
+                        try await communityTrips.publish(draft, coverJPEG: coverJPEG, authorID: ownerID, using: store)
+                    }
+                    .preferredColorScheme(colorScheme)
                 }
-                .preferredColorScheme(colorScheme)
+            }
+            .sheet(isPresented: $showMyCommunityGuides, onDismiss: { onboarding.isPaused = false }) {
+                if let ownerID = auth.communityAuthorID {
+                    MyCommunityGuidesView(ownerID: ownerID)
+                        .preferredColorScheme(colorScheme)
+                }
             }
             .sheet(item: $communityReportTarget) { target in
                 ReportContentView(target: target)
@@ -630,7 +713,7 @@ struct RecScreen: View {
                     sortOrder: $sortOrder,
                     budgetFloor: Self.budgetFloor,
                     budgetCap: Self.budgetCap,
-                    matchCount: filteredDestinations.count,
+                    matchCount: filteredDestinations.count + matchingCommunityGuides.count,
                     onReset: resetFilters
                 )
                 .presentationDetents([.medium, .large])
@@ -659,7 +742,7 @@ struct RecScreen: View {
                 Button("Try again") { perform(action, afterSignIn: true) }
                 Button("Cancel", role: .cancel) { onboarding.isPaused = false }
             } message: { _ in
-                Text("Check your connection and try again. Your itinerary hasn’t been created yet.")
+                Text("Check your connection and try again. No changes have been made to your trips.")
             }
             // Close the sheet the moment they're signed in, so a sign-in detour doesn't
             // cost them the tap that triggered it. `pendingAction` is deliberately left
@@ -678,6 +761,14 @@ struct RecScreen: View {
             }
             .task(id: auth.session?.accessToken) {
                 await communityTrips.load(using: store)
+            }
+            .task(id: communityRequest) {
+                if let request = communityRequest {
+                    await communityCatalog.load(request, using: store, debounce: !request.text.isEmpty)
+                }
+            }
+            .task(id: savedCommunityRequest) {
+                await loadSavedCommunityGuides(savedCommunityRequest)
             }
             // The walkthrough is the last step of the first-run sequence, and this is
             // the tab that owns it. Keying on the step *and* `isActive` keeps the old
@@ -699,13 +790,14 @@ struct RecScreen: View {
 
     private func communityGuideDetail(_ guide: CommunityTripGuide) -> some View {
         let isAuthor = auth.isAuthenticated && guide.authorID == store.currentUser.id
+        let bookmark = CommunityTripGuide.bookmarkID(guide.id)
         return DestinationDetailView(
             destination: guide.destination,
-            isSaved: false,
-            onToggleSave: {},
+            isSaved: auth.isAuthenticated && savedIDs.contains(bookmark),
+            onToggleSave: { requireAccount(.save(destinationID: bookmark)) },
             onUseAsPlan: { requireAccount(.startCommunityItinerary(guideID: guide.id, plan: $0)) },
             isCheckingStarterPlan: isCheckingCommunityGuide,
-            showsSaveAction: false,
+            onAddToTrip: { requireAccount(.addCommunityStops(guideID: guide.id)) },
             onReport: isAuthor ? nil : { requireAccount(.reportCommunityGuide(guideID: guide.id)) },
             onEdit: isAuthor ? { communityGuideBeingEdited = guide } : nil,
             onDelete: isAuthor ? {
@@ -713,6 +805,37 @@ struct RecScreen: View {
                 if !navigationPath.isEmpty { navigationPath.removeLast() }
             } : nil
         )
+    }
+
+    private func loadSavedCommunityGuides(_ request: SavedCommunityRequest) async {
+        guard !Task.isCancelled, savedCommunityRequest == request else { return }
+        savedCommunityLoadFailed = false
+        guard let token = request.token, !request.ids.isEmpty else {
+            savedCommunityCache = []
+            resolvedSavedCommunityRequest = nil
+            return
+        }
+        do {
+            let guides: [CommunityTripGuide]
+            if AppStoreDemoData.isEnabled {
+                let demo = CommunityTripGuide.preview
+                guides = request.ids.contains(demo.id) ? [demo] : []
+            } else {
+                guides = try await store.withFreshTokenIfNeeded(initialToken: token) { token in
+                    try await CommunityTripsRepository.shared.fetch(ids: request.ids, accessToken: token)
+                }
+            }
+            guard !Task.isCancelled, savedCommunityRequest == request else { return }
+            let visible = Set(guides.map(\.id))
+            for id in request.ids where !visible.contains(id) {
+                communityTrips.removeUnavailableGuide(id)
+            }
+            savedCommunityCache = guides
+            resolvedSavedCommunityRequest = request
+        } catch {
+            guard !Task.isCancelled, savedCommunityRequest == request else { return }
+            savedCommunityLoadFailed = true
+        }
     }
 
     @ViewBuilder
@@ -989,6 +1112,57 @@ struct RecScreen: View {
         }
     }
 
+    private var savedCommunitySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Saved community guides")
+                .font(Theme.Typography.sectionTitle)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(savedCommunityGuides) { guide in
+                communityResult(guide)
+            }
+            if savedCommunityLoadFailed {
+                Button("Retry loading saved guides") {
+                    Task { await loadSavedCommunityGuides(savedCommunityRequest) }
+                }
+            } else if savedCommunityRequest == resolvedSavedCommunityRequest {
+                let visible = Set(savedCommunityGuides.map(\.id))
+                ForEach(savedCommunityRequest.ids.filter { !visible.contains($0) }, id: \.self) { id in
+                    Button("Remove unavailable bookmark", role: .destructive) {
+                        requireAccount(.save(destinationID: CommunityTripGuide.bookmarkID(id)))
+                    }
+                    .frame(minHeight: 44)
+                }
+            } else if savedCommunityGuides.isEmpty {
+                ProgressView("Loading saved guides…")
+            }
+        }
+    }
+
+    private func openCommunityGuide(_ guide: CommunityTripGuide) {
+        isSearchFocused = false
+        communityTrips.remember(guide)
+        navigationPath.append(CommunityTripRoute(guideID: guide.id))
+    }
+
+    private func communityResult(_ guide: CommunityTripGuide) -> some View {
+        Button {
+            openCommunityGuide(guide)
+        } label: {
+            HStack(spacing: 12) {
+                CommunityGuideRow(guide: guide)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .contentShape(.rect)
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityIdentifier("community-guide-result-\(guide.id)")
+    }
+
     private func savedTile(_ destination: Destination) -> some View {
         VStack(spacing: 6) {
             NavigationLink(value: destination.id) {
@@ -1072,12 +1246,19 @@ struct RecScreen: View {
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens the community trip framework")
             }
+            Button("My Guides", systemImage: "doc.text") {
+                requireAccount(.manageCommunityGuides)
+            }
+            .font(Theme.Typography.rowTitle)
+            .frame(minHeight: 44, alignment: .leading)
 
             if !communityTrips.guides.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(communityTrips.guides) { guide in
-                            NavigationLink(value: CommunityTripRoute(guideID: guide.id)) {
+                            Button {
+                                openCommunityGuide(guide)
+                            } label: {
                                 CommunityGuideCard(guide: guide)
                             }
                             .buttonStyle(PressableStyle())
@@ -1089,6 +1270,9 @@ struct RecScreen: View {
                 }
                 .scrollTargetBehavior(.viewAligned)
                 .padding(.horizontal, -16)
+                NavigationLink("See all community guides", value: CommunityDirectory())
+                    .font(Theme.Typography.rowTitle)
+                    .frame(minHeight: 44, alignment: .leading)
             } else {
                 switch communityTrips.loadState {
                 case .idle, .loading:
@@ -1225,21 +1409,23 @@ struct RecScreen: View {
         VStack(alignment: .leading, spacing: 14) {
             // Search reports its result count; filtering used to leave the user to
             // count tiles themselves.
+            let community = matchingCommunityGuides
+            let count = destinations.count + community.count
             sectionTitle(
                 "Matching trips",
-                subtitle: matchCountSubtitle(destinations.count),
-                trailing: "\(destinations.count)"
+                subtitle: communityResultsPending && count == 0 ? "Checking community guides…" : matchCountSubtitle(count),
+                trailing: "\(count)"
             )
 
-            if destinations.isEmpty {
+            if count == 0 && !communityResultsPending {
                 // Name the actual problem: with several facets on, "broaden your
                 // budget" was frequently the wrong advice.
                 ContentUnavailableView {
                     Label("No trips match", systemImage: "line.3.horizontal.decrease.circle")
                 } description: {
                     Text(activeFilterCount == 1
-                         ? "No curated guide matches that filter. Remove it above to widen the search."
-                         : "No curated guide fits all \(activeFilterCount) of your filters. Remove one above to widen the search.")
+                         ? "No guide matches that filter. Remove it above to widen the search."
+                         : "No guide fits all \(activeFilterCount) of your filters. Remove one above to widen the search.")
                 } actions: {
                     Button("Clear all filters", action: resetFilters)
                         .font(Theme.Typography.rowTitle)
@@ -1248,9 +1434,10 @@ struct RecScreen: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
                 .homePanel(cornerRadius: 20)
-            } else {
+            } else if !destinations.isEmpty {
                 destinationGrid(destinations)
             }
+            communityResultList(community)
         }
     }
 
@@ -1586,7 +1773,9 @@ struct RecScreen: View {
 
     @ViewBuilder
     private func searchResultsList(_ results: [Destination]) -> some View {
-        if results.isEmpty {
+        let community = matchingCommunityGuides
+        let count = results.count + community.count
+        if count == 0 && !communityResultsPending {
             // Searching now runs inside the active filters, so an empty result with
             // filters on needs to say so — otherwise the query looks like the culprit.
             ContentUnavailableView {
@@ -1594,7 +1783,7 @@ struct RecScreen: View {
             } description: {
                 Text(isFiltering
                      ? "Nothing matches “\(searchQuery)” with your filters applied."
-                     : "There's no curated guide for “\(searchQuery)” yet — but you can still plan the trip yourself.")
+                     : "There's no guide for “\(searchQuery)” yet. You can still plan the trip yourself.")
             } actions: {
                 if isFiltering {
                     Button("Search without filters", action: resetFilters)
@@ -1626,10 +1815,12 @@ struct RecScreen: View {
             VStack(alignment: .leading, spacing: 12) {
                 // Two explicit keys instead of an inline "s" — the old form baked
                 // English plural rules into the localization key.
-                Text(results.count == 1 ? "1 result" : "\(results.count) results")
-                    .font(.app(.subheadline, .semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 0)
+                if count > 0 {
+                    Text(count == 1 ? "1 result" : "\(count) results")
+                        .font(.app(.subheadline, .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                communityResultList(community)
                 ForEach(results) { destination in
 
                     NavigationLink(value: destination.id) {
@@ -1644,6 +1835,31 @@ struct RecScreen: View {
                 }
             }
         }
+    }
+
+    private var communityResultsPending: Bool {
+        communityCatalog.request != communityRequest || communityCatalog.isLoading
+            || communityCatalog.failed || communityCatalog.hasMore
+    }
+
+    private func communityResultList(_ guides: [CommunityTripGuide]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(guides) { guide in communityResult(guide) }
+            if communityCatalog.request != communityRequest || communityCatalog.isLoading {
+                ProgressView("Loading community guides…")
+            } else if communityCatalog.failed {
+                Button("Retry loading community guides") { loadCommunityResults(more: communityCatalog.hasMore) }
+                    .frame(minHeight: 44)
+            } else if communityCatalog.hasMore {
+                Button("Load more community guides") { loadCommunityResults(more: true) }
+                    .frame(minHeight: 44)
+            }
+        }
+    }
+
+    private func loadCommunityResults(more: Bool) {
+        guard let request = communityRequest else { return }
+        Task { await communityCatalog.load(request, using: store, more: more) }
     }
 
     /// Whether the destination itself (not one of its stops) matched the query, in

@@ -94,6 +94,7 @@ extension LegalDocument {
             ], id: 9),
             Section(title: "Information stored on your device", paragraphs: [
                 "TripSplit keeps your sign-in session in the iOS Keychain and caches trips, images, and your profile on the device so the app works quickly and offline. Trip and image caches use iOS file protection. Signing out or deleting your account removes this cached data, along with map and explore search history.",
+                "Private community guide drafts and their draft cover photos stay on this device with iOS file protection. TripSplit sends the guide and any attached cover photo when you choose to publish. Signing out or deleting your account removes the drafts from this device.",
                 "Appearance, currency, and similar preferences stay on the device and are not linked to your account.",
             ], id: 10),
             Section(title: "Your choices and rights", paragraphs: [

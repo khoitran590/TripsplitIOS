@@ -141,9 +141,42 @@ extension TripStore {
             endDate: end,
             allowMembersToPayForOthers: true,
             itinerary: Itinerary(totalBudget: 90_000, days: [dayOne, dayTwo]),
-            sharedMapPlaces: [sensoji]
+            sharedMapPlaces: [sensoji],
+            pinnedFeedPostIDs: [UUID(uuidString: "D4000000-0000-0000-0000-000000000001")!]
         )
         trips = [trip]
+        let pinnedLogistics = FeedPost(
+            id: UUID(uuidString: "D4000000-0000-0000-0000-000000000001")!,
+            authorID: alex.id,
+            authorName: alex.name,
+            text: "Hotel check-in is at 3 PM (Asakusa View Hotel). Meet in the lobby at 6:30 PM before dinner!",
+            locationName: "Sensō-ji",
+            location: ExpenseLocation(
+                name: "Sensō-ji",
+                address: "2 Chome-3-1 Asakusa, Tokyo",
+                latitude: 35.7148,
+                longitude: 139.7967
+            ),
+            date: start,
+            reactions: ["👍": [jamie.id, sam.id]]
+        )
+        let dinnerPollPost = FeedPost(
+            id: UUID(uuidString: "D4000000-0000-0000-0000-000000000002")!,
+            authorID: jamie.id,
+            authorName: jamie.name,
+            text: FeedPost.composeBody(
+                caption: "Where should we go after Shibuya Sky tomorrow night?",
+                poll: FeedPoll(options: ["Ichiran Ramen", "Omoide Yokocho Yakitori", "Conveyor Belt Sushi"])
+            ),
+            locationName: "Shibuya Sky",
+            date: dinnerDate,
+            reactions: [
+                FeedPoll.reactionKey(for: 0): [alex.id, jamie.id],
+                FeedPoll.reactionKey(for: 1): [sam.id],
+                "🔥": [alex.id]
+            ]
+        )
+        feedPostsByTrip[trip.id] = [dinnerPollPost, pinnedLogistics]
         usdRates = ["USD": 1, "JPY": 152]
         cloudLoadState = .loaded
         syncState = .idle

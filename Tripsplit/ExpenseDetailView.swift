@@ -9,6 +9,8 @@ struct ExpenseDetailView: View {
 
     @State private var commentText = ""
     @State private var editingExpense: Expense?
+    @State private var isSharingToFeed = false
+    @State private var sharedToFeedFeedback: ActionFeedback?
     @FocusState private var commentFieldFocused: Bool
 
     private var trip: Trip? { store.trip(tripID) }
@@ -104,6 +106,49 @@ struct ExpenseDetailView: View {
                     .font(.app(.caption, .medium))
                     .foregroundStyle(.secondary)
             }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await shareExpenseToFeed(exp) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSharingToFeed {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "photo.on.rectangle.angled")
+                        }
+                        Text("Share to Trip Feed")
+                    }
+                    .font(Theme.Typography.rowTitle)
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Theme.accent.opacity(0.12), in: .capsule)
+                }
+                .buttonStyle(.plain)
+                .disabled(isSharingToFeed)
+
+                Spacer(minLength: 0)
+            }
+
+            if let sharedToFeedFeedback {
+                ActionFeedbackView(feedback: sharedToFeedFeedback)
+            }
+        }
+    }
+
+    private func shareExpenseToFeed(_ exp: Expense) async {
+        guard !isSharingToFeed else { return }
+        isSharingToFeed = true
+        sharedToFeedFeedback = nil
+        defer { isSharingToFeed = false }
+        do {
+            try await store.shareExpenseToFeed(exp, in: tripID)
+            sharedToFeedFeedback = .success(String(localized: "Shared to Trip Feed."))
+        } catch {
+            sharedToFeedFeedback = .failure((error as? AuthError)?.message ?? String(localized: "Couldn't share to Trip Feed."))
         }
     }
 

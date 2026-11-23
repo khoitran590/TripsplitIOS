@@ -35,7 +35,7 @@ enum ExploreStyle: String, CaseIterable, Identifiable {
 
     /// The tags each style covers. Grouped here so the chips, the filter sheet, and
     /// the curated "Food cities" rail can't drift apart.
-    private var tags: Set<String> {
+    var tags: Set<String> {
         switch self {
         case .foodie: ["Foodie", "Markets", "Night markets"]
         case .beach: ["Beach", "Coastal"]
@@ -148,6 +148,15 @@ enum TripLengthFilter: String, CaseIterable, Identifiable {
         case .long: days >= 6
         }
     }
+
+    var communityDays: ClosedRange<Int>? {
+        switch self {
+        case .any: nil
+        case .short: 1...3
+        case .medium: 4...5
+        case .long: 6...30
+        }
+    }
 }
 
 /// An Explore action that requires an account. Held while the sign-in sheet is up so
@@ -160,14 +169,17 @@ enum ExploreGatedAction: Equatable {
     case createItinerary(prefill: String?)
     case startItinerary(StarterItineraryPlan)
     case submitCommunityGuide
+    case manageCommunityGuides
     case startCommunityItinerary(guideID: UUID, plan: StarterItineraryPlan)
+    case addCommunityStops(guideID: UUID)
     case reportCommunityGuide(guideID: UUID)
 
     var title: LocalizedStringKey {
         switch self {
         case .save: "Sign in to save this guide"
-        case .createItinerary, .startItinerary, .startCommunityItinerary: "Sign in to start planning"
+        case .createItinerary, .startItinerary, .startCommunityItinerary, .addCommunityStops: "Sign in to start planning"
         case .submitCommunityGuide: "Sign in to share your guide"
+        case .manageCommunityGuides: "Sign in to open My Guides"
         case .reportCommunityGuide: "Sign in to report this guide"
         }
     }
@@ -182,8 +194,12 @@ enum ExploreGatedAction: Equatable {
             "We'll copy this guide into an editable plan on your account as soon as you're signed in."
         case .submitCommunityGuide:
             "Community guides are connected to your account so travelers know who curated them and recommendations can be moderated safely."
+        case .manageCommunityGuides:
+            "Use your account to manage your published guides and private drafts on this device."
         case .startCommunityItinerary:
             "We'll copy this community guide into an editable plan on your account as soon as you're signed in."
+        case .addCommunityStops:
+            "Sign in to choose which trip and day to add these places to."
         case .reportCommunityGuide:
             "Reports are private and connected to your account so the TripSplit moderation team can review them safely."
         }

@@ -31,6 +31,7 @@ struct Destination: Identifiable {
     var coverImagePath: String? = nil
     /// Community guides have a numeric budget alongside their abbreviated price.
     var exactBudgetUSD: Double? = nil
+    var communityGuideID: UUID? = nil
 }
 
 struct StarterItineraryPlan: Identifiable, Equatable {
@@ -94,6 +95,19 @@ struct TravelPlanItem: Identifiable {
 }
 
 extension TravelPlanItem {
+    func itineraryStop(kind: ItineraryStopKind, area: String, communitySource: CommunityStopSource? = nil) -> ItineraryStop {
+        let coordinate = CLLocationCoordinate2D(latitude: latitude ?? .nan, longitude: longitude ?? .nan)
+        let hasPin = CLLocationCoordinate2DIsValid(coordinate)
+        return ItineraryStop(
+            name: name, kind: kind, notes: detail, cost: estimatedCostUSD,
+            latitude: hasPin ? latitude : nil, longitude: hasPin ? longitude : nil,
+            address: address, area: area, placeIdentifier: placeIdentifier, resolvedName: name,
+            resolutionConfidence: hasPin ? 1 : nil, locationSource: hasPin ? .userSelected : nil,
+            resolutionVersion: hasPin ? 3 : nil, isUserPlaced: hasPin,
+            communitySource: communitySource
+        )
+    }
+
     /// A deliberately broad USD estimate used for ranking recommendations. The
     /// curated price labels are intentionally friendly rather than pretending to be
     /// exact quotes, so this is only used to keep a guide's mix of free, paid, and
@@ -1271,44 +1285,18 @@ extension Destination {
     func starterPlan(startDate: Date? = nil) -> StarterItineraryPlan {
         let dayCount = min(max(days, 1), 30)
         var itineraryDays = (0..<dayCount).map { _ in ItineraryDay() }
+        let area = "\(city), \(country)"
+        func source(for item: TravelPlanItem) -> CommunityStopSource? {
+            communityGuideID.map { CommunityStopSource(guideID: $0, stopID: item.id, guideTitle: title) }
+        }
         for (index, place) in recommendedPlaces.enumerated() {
             itineraryDays[index % dayCount].stops.append(
-                ItineraryStop(
-                    name: place.name,
-                    kind: .location,
-                    notes: place.detail,
-                    cost: place.estimatedCostUSD,
-                    latitude: place.latitude,
-                    longitude: place.longitude,
-                    address: place.address,
-                    area: "\(city), \(country)",
-                    placeIdentifier: place.placeIdentifier,
-                    resolvedName: place.name,
-                    resolutionConfidence: place.latitude == nil ? nil : 1,
-                    locationSource: place.latitude == nil ? nil : .userSelected,
-                    resolutionVersion: place.latitude == nil ? nil : 3,
-                    isUserPlaced: place.latitude != nil
-                )
+                place.itineraryStop(kind: .location, area: area, communitySource: source(for: place))
             )
         }
         for (index, restaurant) in recommendedRestaurants.enumerated() {
             itineraryDays[index % dayCount].stops.append(
-                ItineraryStop(
-                    name: restaurant.name,
-                    kind: .restaurant,
-                    notes: restaurant.detail,
-                    cost: restaurant.estimatedCostUSD,
-                    latitude: restaurant.latitude,
-                    longitude: restaurant.longitude,
-                    address: restaurant.address,
-                    area: "\(city), \(country)",
-                    placeIdentifier: restaurant.placeIdentifier,
-                    resolvedName: restaurant.name,
-                    resolutionConfidence: restaurant.latitude == nil ? nil : 1,
-                    locationSource: restaurant.latitude == nil ? nil : .userSelected,
-                    resolutionVersion: restaurant.latitude == nil ? nil : 3,
-                    isUserPlaced: restaurant.latitude != nil
-                )
+                restaurant.itineraryStop(kind: .restaurant, area: area, communitySource: source(for: restaurant))
             )
         }
         let budget = SplitEngine.roundToTwo(budgetValue)

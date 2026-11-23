@@ -83,6 +83,21 @@ nonisolated struct CommunityTripRoute: Hashable, Sendable {
     let guideID: UUID
 }
 
+extension CommunityTripGuide {
+    nonisolated static func bookmarkID(_ id: UUID) -> String {
+        "community-\(id.uuidString.lowercased())"
+    }
+
+    nonisolated static func guideID(fromBookmark id: String) -> UUID? {
+        guard id.hasPrefix("community-") else { return nil }
+        return UUID(uuidString: String(id.dropFirst("community-".count)))
+    }
+
+    nonisolated func matchesSearch(_ text: String) -> Bool {
+        text.isEmpty || [title, city, country, style].contains { $0.localizedCaseInsensitiveContains(text) }
+    }
+}
+
 @MainActor
 extension CommunityTripGuide {
     /// Adapts community content to the existing curated-guide UI and starter-plan
@@ -104,7 +119,7 @@ extension CommunityTripGuide {
         let daily = roundedBudget / Double(max(days, 1))
 
         return Destination(
-            id: "community-\(id.uuidString.lowercased())",
+            id: Self.bookmarkID(id),
             title: title,
             city: city,
             country: country,
@@ -147,7 +162,8 @@ extension CommunityTripGuide {
             customLatitude: latitude,
             customLongitude: longitude,
             coverImagePath: coverImagePath,
-            exactBudgetUSD: budgetUSD
+            exactBudgetUSD: budgetUSD,
+            communityGuideID: id
         )
     }
 
@@ -196,12 +212,107 @@ actor CommunityTripsRepository {
         return decoder
     }()
 
+    nonisolated struct Cursor: Sendable, Equatable {
+        let createdAt: String
+        let id: UUID
+    }
+
+    nonisolated struct Page: Sendable {
+        let guides: [CommunityTripGuide]
+        let next: Cursor?
+    }
+
+    nonisolated struct Filters: Sendable, Equatable {
+        var days: ClosedRange<Int>?
+        var styles: [String] = []
+        var maxBudgetUSD: Double?
+
+        func matches(_ guide: CommunityTripGuide) -> Bool {
+            (days?.contains(guide.days) ?? true)
+                && (styles.isEmpty || styles.contains(guide.style))
+                && (maxBudgetUSD.map { guide.budgetUSD <= $0 } ?? true)
+        }
+    }
+
+    private nonisolated struct PageRow: Decodable {
+        let guide: CommunityTripGuide
+        let timestamp: String
+
+        init(from decoder: Decoder) throws {
+            guide = try CommunityTripGuide(from: decoder)
+            timestamp = try decoder.container(keyedBy: CommunityTripGuide.CodingKeys.self).decode(String.self, forKey: .createdAt)
+        }
+    }
+
+    private let guideColumns = "id,author_id,author_name,title,city,country,style,days,budget_usd,places,restaurants,planner_note,best_base,getting_around,book_first,use_count,created_at,latitude,longitude,cover_image_path"
+
+    func fetchPage(search: String = "", filters: Filters = .init(), authorID: UUID? = nil, before: Cursor? = nil,
+                   limit: Int = 30, accessToken: String?) async throws -> Page {
+        let size = min(max(limit, 1), 100)
+        var conditions: [String] = []
+        let text = String(search.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        if !text.isEmpty {
+            // Escape LIKE wildcards, then quote the pattern for PostgREST's filter parser.
+            let literal = text
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            let quoted = literal.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let fields = ["title", "city", "country", "style"].map { "\($0).ilike.\"%\(quoted)%\"" }
+            conditions.append("or(\(fields.joined(separator: ",")))")
+        }
+        if let before {
+            conditions.append("or(created_at.lt.\(before.createdAt),and(created_at.eq.\(before.createdAt),id.lt.\(before.id.uuidString.lowercased())))")
+        }
+        if let days = filters.days {
+            conditions.append("days.gte.\(days.lowerBound)")
+            conditions.append("days.lte.\(days.upperBound)")
+        }
+        if !filters.styles.isEmpty {
+            conditions.append("style.in.(\(filters.styles.map { "\"\($0)\"" }.joined(separator: ",")))")
+        }
+        if let maxBudget = filters.maxBudgetUSD {
+            conditions.append("budget_usd.lte.\(maxBudget)")
+        }
+
+        var items = [
+            URLQueryItem(name: "order", value: "created_at.desc,id.desc"),
+            URLQueryItem(name: "limit", value: String(size + 1)),
+        ]
+        if let authorID {
+            items.append(URLQueryItem(name: "author_id", value: "eq.\(authorID.uuidString.lowercased())"))
+        }
+        if !conditions.isEmpty {
+            items.append(URLQueryItem(name: "and", value: "(\(conditions.joined(separator: ",")))"))
+        }
+        let rows = try decoder.decode([PageRow].self, from: await guideData(items, accessToken: accessToken))
+        let guides = rows.prefix(size)
+        let cursor = rows.count > size ? guides.last.map { Cursor(createdAt: $0.timestamp, id: $0.guide.id) } : nil
+        return Page(guides: guides.map(\.guide), next: cursor)
+    }
+
+    func fetch(ids: [UUID], accessToken: String) async throws -> [CommunityTripGuide] {
+        var guides: [CommunityTripGuide] = []
+        for start in stride(from: 0, to: ids.count, by: 40) {
+            try Task.checkCancellation()
+            let ids = ids[start..<min(start + 40, ids.count)].map { $0.uuidString.lowercased() }.joined(separator: ",")
+            let data = try await guideData([URLQueryItem(name: "id", value: "in.(\(ids))")], accessToken: accessToken)
+            guides += try decoder.decode([CommunityTripGuide].self, from: data)
+        }
+        return guides
+    }
+
+    private func guideData(_ items: [URLQueryItem], accessToken: String?) async throws -> Data {
+        var query = URLComponents()
+        query.path = "/rest/v1/community_trip_guides"
+        query.queryItems = [URLQueryItem(name: "select", value: guideColumns)] + items
+        let path = query.string!.replacingOccurrences(of: "+", with: "%2B")
+        return try await send("GET", path, accessToken: accessToken)
+    }
+
     func fetch(limit: Int = 30, accessToken: String?) async throws -> [CommunityTripGuide] {
-        let safeLimit = min(max(limit, 1), 100)
-        let columns = "id,author_id,author_name,title,city,country,style,days,budget_usd,places,restaurants,planner_note,best_base,getting_around,book_first,use_count,created_at,latitude,longitude,cover_image_path"
-        let path = "/rest/v1/community_trip_guides?select=\(columns)&order=created_at.desc&limit=\(safeLimit)"
-        let data = try await send("GET", path, accessToken: accessToken)
-        return try decoder.decode([CommunityTripGuide].self, from: data)
+        try await fetchPage(limit: limit, accessToken: accessToken).guides
     }
 
     func isVisible(guideID: UUID, accessToken: String) async throws -> Bool {
@@ -266,13 +377,28 @@ actor CommunityTripsRepository {
             coverImagePath: draft.coverImagePath
         )
         let body = try JSONEncoder().encode(payload)
-        let data = try await send(
-            "POST",
-            "/rest/v1/community_trip_guides",
-            accessToken: accessToken,
-            body: body,
-            extraHeaders: ["Prefer": "return=representation"]
-        )
+        let data: Data
+        do {
+            data = try await send(
+                "POST",
+                "/rest/v1/community_trip_guides",
+                accessToken: accessToken,
+                body: body,
+                extraHeaders: ["Prefer": "return=representation"]
+            )
+        } catch let error as AuthError where error.statusCode == 409 {
+            guard let existing = try await fetch(ids: [draft.guideID], accessToken: accessToken).first,
+                  existing.authorID == authorID else { throw error }
+            guard existing.title == payload.title, existing.city == payload.city, existing.country == payload.country,
+                  existing.style == payload.style, existing.days == payload.days, existing.budgetUSD == payload.budgetUSD,
+                  existing.places == payload.places, existing.restaurants == payload.restaurants,
+                  existing.plannerNote == payload.plannerNote, existing.bestBase == payload.bestBase,
+                  existing.gettingAround == payload.gettingAround, existing.bookFirst == payload.bookFirst,
+                  existing.coverImagePath == payload.coverImagePath else {
+                throw AuthError(message: String(localized: "This guide is already published. Open it in My Guides to update the public version."))
+            }
+            return existing
+        }
         guard let guide = try decoder.decode([CommunityTripGuide].self, from: data).first else {
             throw AuthError(message: "The guide was published, but could not be reloaded.")
         }
@@ -322,8 +448,8 @@ actor CommunityTripsRepository {
                 try container.encode(bestBase, forKey: .bestBase)
                 try container.encode(gettingAround, forKey: .gettingAround)
                 try container.encode(bookFirst, forKey: .bookFirst)
-                try container.encodeIfPresent(latitude, forKey: .latitude)
-                try container.encodeIfPresent(longitude, forKey: .longitude)
+                try container.encode(latitude, forKey: .latitude)
+                try container.encode(longitude, forKey: .longitude)
                 // Sent as an explicit null so removing the photo clears the column.
                 try container.encode(coverImagePath, forKey: .coverImagePath)
             }
@@ -432,8 +558,18 @@ final class CommunityTripsModel {
 
     private(set) var guides: [CommunityTripGuide] = []
     private(set) var loadState: LoadState = .idle
+    private var openedGuides: [UUID: CommunityTripGuide] = [:]
+
+    func guide(_ id: UUID) -> CommunityTripGuide? {
+        openedGuides[id] ?? guides.first { $0.id == id }
+    }
+
+    func remember(_ guide: CommunityTripGuide) {
+        openedGuides[guide.id] = guide
+    }
 
     func removeUnavailableGuide(_ guideID: UUID) {
+        openedGuides.removeValue(forKey: guideID)
         guides.removeAll { $0.id == guideID }
     }
 
@@ -470,19 +606,33 @@ final class CommunityTripsModel {
         }
     }
 
-    func publish(_ draft: CommunityTripDraft, coverJPEG: Data?, using store: TripStore) async throws {
-        guard let token = try await store.authorizedAccessToken() else {
+    func publish(_ draft: CommunityTripDraft, coverJPEG: Data?, authorID: UUID, using store: TripStore) async throws {
+        guard let token = try await store.authorizedAccessToken(),
+              TripStore.userID(fromJWT: token) == authorID else {
             throw AuthError(message: "Sign in to publish a community guide.")
         }
         var resolvedDraft = await draftWithResolvedCenter(draft)
+        guard store.accessToken.flatMap(TripStore.userID(fromJWT:)) == authorID else {
+            throw AuthError(message: "Sign in to publish a community guide.")
+        }
         if let coverJPEG {
+            let existing = try await store.withFreshTokenIfNeeded(initialToken: token) { freshToken in
+                try await CommunityTripsRepository.shared.fetch(ids: [draft.guideID], accessToken: freshToken)
+            }
+            guard existing.isEmpty else {
+                throw AuthError(message: String(localized: "This guide is already published. Open it in My Guides to update the public version."))
+            }
             // Uploaded first: a guide is never published pointing at a photo that failed.
-            resolvedDraft.coverImagePath = try await uploadCover(coverJPEG, guideID: draft.guideID, using: store)
+            resolvedDraft.coverImagePath = try await uploadCover(coverJPEG, guideID: draft.guideID, authorID: authorID, using: store)
         }
         let guide = try await store.withFreshTokenIfNeeded(initialToken: token) { freshToken in
-            try await CommunityTripsRepository.shared.insert(
+            guard TripStore.userID(fromJWT: freshToken) == authorID,
+                  store.accessToken.flatMap(TripStore.userID(fromJWT:)) == authorID else {
+                throw AuthError(message: "Sign in to publish a community guide.")
+            }
+            return try await CommunityTripsRepository.shared.insert(
                 resolvedDraft,
-                authorID: store.currentUser.id,
+                authorID: authorID,
                 accessToken: freshToken
             )
         }
@@ -492,7 +642,7 @@ final class CommunityTripsModel {
     }
 
     func update(_ draft: CommunityTripDraft, guideID: UUID, coverJPEG: Data?, using store: TripStore) async throws {
-        guard let existing = guides.first(where: { $0.id == guideID }),
+        guard let existing = guide(guideID),
               existing.authorID == store.currentUser.id else {
             throw AuthError(message: "Only the guide's author can edit it.")
         }
@@ -501,7 +651,7 @@ final class CommunityTripsModel {
         }
         var resolvedDraft = await draftWithResolvedCenter(draft)
         if let coverJPEG {
-            resolvedDraft.coverImagePath = try await uploadCover(coverJPEG, guideID: guideID, using: store)
+            resolvedDraft.coverImagePath = try await uploadCover(coverJPEG, guideID: guideID, authorID: existing.authorID, using: store)
         }
         let updated = try await store.withFreshTokenIfNeeded(initialToken: token) { freshToken in
             try await CommunityTripsRepository.shared.update(
@@ -510,12 +660,12 @@ final class CommunityTripsModel {
                 accessToken: freshToken
             )
         }
-        guard let index = guides.firstIndex(where: { $0.id == guideID }) else { return }
-        guides[index] = updated
+        remember(updated)
+        if let index = guides.firstIndex(where: { $0.id == guideID }) { guides[index] = updated }
     }
 
     func delete(_ guideID: UUID, using store: TripStore) async throws {
-        guard let existing = guides.first(where: { $0.id == guideID }),
+        guard let existing = guide(guideID),
               existing.authorID == store.currentUser.id else {
             throw AuthError(message: "Only the guide's author can delete it.")
         }
@@ -525,18 +675,23 @@ final class CommunityTripsModel {
         try await store.withFreshTokenIfNeeded(initialToken: token) { freshToken in
             try await CommunityTripsRepository.shared.delete(guideID: guideID, accessToken: freshToken)
         }
-        guides.removeAll { $0.id == guideID }
+        removeUnavailableGuide(guideID)
     }
 
     /// Uploads the cover under the author's lowercased user id, which storage RLS
     /// compares to `auth.uid()`, and returns the storage path the guide stores.
-    private func uploadCover(_ jpeg: Data, guideID: UUID, using store: TripStore) async throws -> String {
-        let path = "\(store.currentUser.id.uuidString.lowercased())/community-\(guideID.uuidString.lowercased()).jpg"
-        guard let token = try await store.authorizedAccessToken() else {
+    private func uploadCover(_ jpeg: Data, guideID: UUID, authorID: UUID, using store: TripStore) async throws -> String {
+        let path = "\(authorID.uuidString.lowercased())/community-\(guideID.uuidString.lowercased()).jpg"
+        guard let token = try await store.authorizedAccessToken(),
+              TripStore.userID(fromJWT: token) == authorID else {
             throw AuthError(message: "Sign in to upload the cover photo.")
         }
         return try await store.withFreshTokenIfNeeded(initialToken: token) { freshToken in
-            try await ReceiptStorage.shared.upload(
+            guard TripStore.userID(fromJWT: freshToken) == authorID,
+                  store.accessToken.flatMap(TripStore.userID(fromJWT:)) == authorID else {
+                throw AuthError(message: "Sign in to upload the cover photo.")
+            }
+            return try await ReceiptStorage.shared.upload(
                 jpeg,
                 path: path,
                 assetType: "community_cover",
@@ -589,7 +744,7 @@ final class CommunityTripsModel {
 
 // MARK: - Submission framework
 
-nonisolated struct CommunityGuideEntry: Identifiable, Equatable, Sendable {
+nonisolated struct CommunityGuideEntry: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     var name = ""
     var detail = ""
@@ -600,7 +755,7 @@ nonisolated struct CommunityGuideEntry: Identifiable, Equatable, Sendable {
     var placeIdentifier: String?
 }
 
-nonisolated struct CommunityTripDraft: Equatable, Sendable {
+nonisolated struct CommunityTripDraft: Codable, Equatable, Sendable {
     /// The guide's id, chosen up front so a new guide's cover photo can be uploaded
     /// under it before the guide exists.
     var guideID = UUID()
@@ -1305,13 +1460,26 @@ private struct CommunityGuidePlaceField: View {
 struct CommunityTripSubmissionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(TripStore.self) private var store
+    @Environment(AuthStore.self) private var auth
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Receives the draft and, when a new cover photo was picked, its JPEG to upload.
     let onPublish: (CommunityTripDraft, Data?) async throws -> Void
     private let editingGuide: CommunityTripGuide?
+    private let ownerID: UUID
+    private let initialDraft: CommunityTripDraft
+    private let initialCoverJPEG: Data?
+    private let hasInitialRecord: Bool
+    private let initialRecordIsSaved: Bool
 
     @State private var draft: CommunityTripDraft
     @State private var step: CommunityGuideStep
     @State private var isPublishing = false
+    @State private var isSavingDraft = false
+    @State private var showCloseConfirmation = false
+    @State private var showPublishConfirmation = false
+    @State private var saveDraftError = false
+    @State private var coverChanged = false
+    @State private var savedDuringPublish = false
     @State private var errorMessage: String?
     @State private var selectedLocationLabel: String
     @State private var autoFilledCountry: String?
@@ -1333,20 +1501,35 @@ struct CommunityTripSubmissionView: View {
     private let costs = ["Free", "Low", "Low-mid", "Mid", "Mid-high", "High"]
 
     init(
+        ownerID: UUID,
         guide: CommunityTripGuide? = nil,
+        record: CommunityDraftRecord? = nil,
+        recordIsSaved: Bool = true,
         onPublish: @escaping (CommunityTripDraft, Data?) async throws -> Void
     ) {
+        self.ownerID = ownerID
         editingGuide = guide
         self.onPublish = onPublish
-        let draft = guide.map(CommunityTripDraft.init) ?? CommunityTripDraft()
+        let draft = guide.map(CommunityTripDraft.init) ?? record?.draft ?? CommunityTripDraft()
+        initialDraft = draft
+        initialCoverJPEG = record?.coverJPEG
+        hasInitialRecord = record != nil
+        initialRecordIsSaved = record != nil && recordIsSaved
         _draft = State(initialValue: draft)
         // Editing opens on Review: every step's state is visible there, one tap from
         // the part the author wants to change.
-        _step = State(initialValue: guide == nil ? .basics : .review)
-        _selectedLocationLabel = State(initialValue: guide.map { "\($0.city), \($0.country)" } ?? "")
+        _step = State(initialValue: guide == nil ? CommunityGuideStep(rawValue: record?.step ?? 0) ?? .basics : .review)
+        _coverPhoto = State(initialValue: record?.coverJPEG.flatMap { UIImage(data: $0) })
+        _selectedLocationLabel = State(initialValue: draft.latitude == nil ? "" : "\(draft.city), \(draft.country)")
         _collapsedEntryIDs = State(initialValue: Set(
             (draft.places + draft.restaurants).filter { !$0.trimmedName.isEmpty }.map(\.id)
         ))
+    }
+
+    private var busy: Bool { isPublishing || isSavingDraft }
+    private var canSaveDraft: Bool { hasInitialRecord || draft != initialDraft || coverChanged }
+    private var hasUnsavedChanges: Bool {
+        draft != initialDraft || coverChanged || (hasInitialRecord && !initialRecordIsSaved)
     }
 
     var body: some View {
@@ -1384,12 +1567,19 @@ struct CommunityTripSubmissionView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        dismiss()
+                        if hasUnsavedChanges { showCloseConfirmation = true }
+                        else { dismiss() }
                     } label: {
                         Image(systemName: "xmark")
                     }
                     .accessibilityLabel("Cancel")
-                    .disabled(isPublishing)
+                    .disabled(busy)
+                }
+                if editingGuide == nil {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save draft") { saveDraft() }
+                            .disabled(!canSaveDraft || busy)
+                    }
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -1401,7 +1591,32 @@ struct CommunityTripSubmissionView: View {
             }
         }
         .environment(\.softElevationTone, .gentle)
-        .interactiveDismissDisabled(isPublishing)
+        .interactiveDismissDisabled(busy || hasUnsavedChanges)
+        .onChange(of: auth.communityAuthorID) { _, id in
+            if id != ownerID { dismiss() }
+        }
+        .confirmationDialog("Close this guide?", isPresented: $showCloseConfirmation, titleVisibility: .visible) {
+            if editingGuide == nil {
+                Button("Save draft") { saveDraft() }
+            }
+            Button("Discard changes", role: .destructive) { dismiss() }
+            Button("Keep editing", role: .cancel) {}
+        } message: {
+            if editingGuide == nil {
+                Text("Save a private draft on this device to return to it in My Guides.")
+            }
+        }
+        .confirmationDialog("Publish this guide to Explore?", isPresented: $showPublishConfirmation, titleVisibility: .visible) {
+            Button("Publish guide") { publish() }
+            Button("Keep editing", role: .cancel) {}
+        } message: {
+            Text("Your display name, guide details, and selected recommendations will be public in Explore. Any photo you attach becomes the guide cover.")
+        }
+        .alert("Couldn’t save the draft", isPresented: $saveDraftError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Your changes are still open. Try saving again before closing the guide.")
+        }
         .onChange(of: coverPick) { _, pick in
             guard let pick else { return }
             Task {
@@ -1422,6 +1637,7 @@ struct CommunityTripSubmissionView: View {
         .fullScreenCover(item: $coverCropCandidate) { candidate in
             CoverCropView(image: candidate.image) { cropped in
                 coverPhoto = cropped
+                coverChanged = true
             }
         }
     }
@@ -1611,6 +1827,7 @@ struct CommunityTripSubmissionView: View {
                     Button(role: .destructive) {
                         withAnimation(.snappy) {
                             coverPhoto = nil
+                            coverChanged = true
                             draft.coverImagePath = nil
                         }
                     } label: {
@@ -2049,6 +2266,13 @@ struct CommunityTripSubmissionView: View {
                     .foregroundStyle(Theme.textSecondary)
                 CommunityGuideCard(guide: previewGuide, coverPhoto: coverPhoto)
                     .allowsHitTesting(false)
+                NavigationLink {
+                    CommunityPublicGuidePreview(guide: previewGuide, cover: coverPhoto)
+                } label: {
+                    Label("Preview public guide", systemImage: "eye")
+                }
+                .buttonStyle(AppActionStyle(primary: false))
+                .disabled(busy)
             }
             .frame(maxWidth: .infinity)
 
@@ -2082,6 +2306,11 @@ struct CommunityTripSubmissionView: View {
                 }
                 .font(Theme.Typography.secondary)
                 .foregroundStyle(Theme.negative)
+                if savedDuringPublish {
+                    Text("Your draft is saved in My Guides.")
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
+                }
             }
 
             Label {
@@ -2224,7 +2453,10 @@ struct CommunityTripSubmissionView: View {
                 .foregroundStyle(Theme.textSecondary)
             }
 
-            HStack(spacing: 12) {
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 12))
+            layout {
                 if let previous = CommunityGuideStep(rawValue: step.rawValue - 1) {
                     Button {
                         go(to: previous)
@@ -2232,13 +2464,14 @@ struct CommunityTripSubmissionView: View {
                         Label("Back", systemImage: "chevron.left")
                     }
                     .buttonStyle(AppActionStyle(primary: false))
-                    .frame(width: 116)
-                    .disabled(isPublishing)
+                    .frame(width: dynamicTypeSize.isAccessibilitySize ? nil : 116)
+                    .disabled(busy)
                 }
 
                 if step == .review {
                     Button {
-                        publish()
+                        if editingGuide == nil { showPublishConfirmation = true }
+                        else { publish() }
                     } label: {
                         HStack(spacing: 8) {
                             if isPublishing { ProgressView().tint(Theme.onAccent) }
@@ -2249,7 +2482,7 @@ struct CommunityTripSubmissionView: View {
                         }
                     }
                     .buttonStyle(AppActionStyle())
-                    .disabled(!draft.canPublish || isPublishing)
+                    .disabled(!draft.canPublish || busy)
                 } else if let next = CommunityGuideStep(rawValue: step.rawValue + 1) {
                     Button {
                         go(to: next)
@@ -2260,6 +2493,7 @@ struct CommunityTripSubmissionView: View {
                         }
                     }
                     .buttonStyle(AppActionStyle())
+                    .disabled(busy)
                 }
             }
         }
@@ -2308,33 +2542,59 @@ struct CommunityTripSubmissionView: View {
         }
     }
 
+    private func coverData() async throws -> Data? {
+        guard coverChanged else { return initialCoverJPEG }
+        guard let coverPhoto else { return nil }
+        guard let data = await UploadImagePreparation.jpegData(from: coverPhoto, maxPixelSize: 1_600, compressionQuality: 0.72) else {
+            throw AuthError(message: String(localized: "Couldn’t prepare the cover photo."))
+        }
+        return data
+    }
+
+    private func saveDraft() {
+        guard !busy, editingGuide == nil else { return }
+        isSavingDraft = true
+        Task {
+            defer { isSavingDraft = false }
+            do {
+                let cover = try await coverData()
+                guard auth.communityAuthorID == ownerID else { return }
+                try CommunityDraftLibrary(accountID: ownerID).save(.init(draft: draft, step: step.rawValue, coverJPEG: cover))
+                dismiss()
+            } catch {
+                saveDraftError = true
+            }
+        }
+    }
+
     private func publish() {
-        guard draft.canPublish, !isPublishing else { return }
+        guard draft.canPublish, !busy else { return }
         isPublishing = true
         errorMessage = nil
         Task {
-            var coverJPEG: Data?
-            if let coverPhoto {
-                coverJPEG = await UploadImagePreparation.jpegData(
-                    from: coverPhoto,
-                    maxPixelSize: 1_600,
-                    compressionQuality: 0.72
-                )
-                guard coverJPEG != nil else {
-                    errorMessage = "Couldn't prepare the cover photo."
-                    isPublishing = false
-                    return
-                }
-            }
+            defer { isPublishing = false }
             do {
+                let coverJPEG = try await coverData()
+                guard auth.communityAuthorID == ownerID else { return }
+                let library = CommunityDraftLibrary(accountID: ownerID)
+                if editingGuide == nil {
+                    try library.save(.init(draft: draft, step: step.rawValue, coverJPEG: coverJPEG))
+                    savedDuringPublish = true
+                }
                 try await onPublish(draft, coverJPEG)
+                if editingGuide == nil {
+                    do {
+                        try library.delete(draft.guideID)
+                    } catch {
+                        BackendSecurity.log("Published community draft cleanup failed", error: error)
+                    }
+                }
                 dismiss()
             } catch {
                 errorMessage = (error as? AuthError)?.message
                     ?? (editingGuide == nil
                         ? "The guide could not be published."
                         : "The guide could not be updated.")
-                isPublishing = false
             }
         }
     }

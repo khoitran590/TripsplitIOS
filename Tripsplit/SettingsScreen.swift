@@ -180,7 +180,12 @@ struct SettingsScreen: View {
                     Button("Sign Out", role: .destructive) { signOut() }
                     Button("Cancel", role: .cancel) {}
                 } message: {
-                    Text("Your trips stay saved to your account. You can sign back in anytime.")
+                    if let id = auth.communityAuthorID,
+                       (try? CommunityDraftLibrary(accountID: id).hasDrafts()) == true {
+                        Text("Your trips and published guides stay saved to your account. Signing out removes private guide drafts from this device.")
+                    } else {
+                        Text("Your trips stay saved to your account. You can sign back in anytime.")
+                    }
                 }
                 .alert("Some changes haven't synced", isPresented: $showUnsyncedSignOutWarning) {
                     Button("Sign Out Anyway", role: .destructive) { signOut(discardingUnsynced: true) }

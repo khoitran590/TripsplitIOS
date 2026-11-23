@@ -7,13 +7,16 @@ import SwiftUI
 /// Every pick is saved straight to `showcase.card`, the way the cover is.
 struct PassportCustomizeView: View {
     let name: String
+    var photo: UIImage? = nil
     let places: [VisitedPlace]
     let statValues: [PassportStat: Int]
     let cover: ShareCardCover
+    var shareURL: URL? = nil
 
     @Environment(TripStore.self) private var store
     /// Held locally while typing so a keystroke isn't a profile save.
     @State private var motto = ""
+    @State private var previewImage: Image?
     @FocusState private var mottoFocused: Bool
 
     private var style: PassportCardStyle { store.userProfile.showcase.card }
@@ -28,6 +31,29 @@ struct PassportCustomizeView: View {
 
     var body: some View {
         Form {
+            Section {
+                HStack {
+                    Spacer()
+                    Group {
+                        if let previewImage {
+                            previewImage
+                                .resizable()
+                                .scaledToFit()
+                        } else {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(LinearGradient(colors: cover.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .aspectRatio(0.8, contentMode: .fit)
+                        }
+                    }
+                    .frame(height: 230)
+                    .clipShape(.rect(cornerRadius: 16))
+                    .shadow(color: Theme.elevatedShadow, radius: 10, y: 6)
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+            }
+
             Section {
                 if places.isEmpty {
                     Text("Add places to your profile to stamp them here.")
@@ -116,6 +142,25 @@ struct PassportCustomizeView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { motto = style.motto }
         .onDisappear(perform: saveMotto)
+        .task(id: store.userProfile.showcase) { renderPreview() }
+    }
+
+    @MainActor
+    private func renderPreview() {
+        let content = ProfileShareCard(
+            name: name,
+            photo: photo,
+            places: places,
+            cover: cover,
+            shareURL: shareURL,
+            showcase: store.userProfile.showcase,
+            statValues: statValues
+        )
+        let renderer = ImageRenderer(content: content.environment(\.colorScheme, .light))
+        renderer.scale = 2
+        if let uiImage = renderer.uiImage {
+            previewImage = Image(uiImage: uiImage)
+        }
     }
 
     /// The visited places as chips; a picked one is filled. A fourth pick is refused

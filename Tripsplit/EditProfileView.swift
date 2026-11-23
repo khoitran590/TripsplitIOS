@@ -5,9 +5,17 @@ import MapKit
 
 // MARK: - Edit profile sheet
 
+/// Anchorable sections inside `EditProfileView` so callers (avatar badge, setup checklist,
+/// Places `+` button) can land the user directly on the section they tapped.
+enum EditProfileSection: Hashable {
+    case cover, photo, details, bio, styles, notes, places, favorite, moments, bucket, privacy
+}
+
 /// Editor for everything on the profile: photo, name, date of birth, bio, and the
 /// visited-places list. Saving persists locally and to the `profiles` table.
 struct EditProfileView: View {
+    var initialSection: EditProfileSection? = nil
+
     @Environment(TripStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
@@ -28,6 +36,7 @@ struct EditProfileView: View {
     /// Set when the cloud write failed: the sheet stays open so the edits aren't lost.
     @State private var showSaveFailed = false
     @State private var showDiscardConfirmation = false
+    @State private var showMomentsPicker = false
     /// Apple Maps autocomplete for the "Where I've been" field.
     @StateObject private var placeCompleter = PlaceSearchCompleter()
     @State private var isResolvingPlace = false
@@ -37,6 +46,7 @@ struct EditProfileView: View {
 
     /// What `load()` put on screen, so Cancel can tell edits from an untouched sheet.
     @State private var loadedSnapshot: [String] = []
+    @State private var didLoad = false
 
     /// Longest bio the profile card and every friend's copy of it are laid out for.
     private static let bioLimit = 160
@@ -69,21 +79,38 @@ struct EditProfileView: View {
                 LinearGradient(colors: Theme.sheetGradient, startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
 
-                ScrollView {
-                    VStack(spacing: 18) {
-                        coverCard
-                        photoCard
-                        detailsCard
-                        bioCard
-                        stylesCard
-                        notesCard
-                        placesCard
-                        favoriteCard
-                        bucketCard
-                        visibilityCard
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 18) {
+                            coverCard.id(EditProfileSection.cover)
+                            photoCard.id(EditProfileSection.photo)
+                            detailsCard.id(EditProfileSection.details)
+                            bioCard.id(EditProfileSection.bio)
+                            stylesCard.id(EditProfileSection.styles)
+                            notesCard.id(EditProfileSection.notes)
+                            placesCard.id(EditProfileSection.places)
+                            favoriteCard.id(EditProfileSection.favorite)
+                            if !store.trips.isEmpty {
+                                momentsCard.id(EditProfileSection.moments)
+                            }
+                            bucketCard.id(EditProfileSection.bucket)
+                            privacyCard.id(EditProfileSection.privacy)
+                        }
+                        .padding()
+                        .padding(.bottom, 24)
                     }
-                    .padding()
-                    .padding(.bottom, 24)
+                    .onAppear {
+                        guard !didLoad else { return }
+                        didLoad = true
+                        load()
+                        if let initialSection {
+                            DispatchQueue.main.async {
+                                withAnimation(.snappy) {
+                                    proxy.scrollTo(initialSection, anchor: .top)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("Edit Profile")
@@ -103,7 +130,6 @@ struct EditProfileView: View {
                     }
                 }
             }
-            .onAppear(perform: load)
             .onChange(of: photoItem) { _, newItem in
                 Task {
                     guard let data = try? await newItem?.loadTransferable(type: Data.self) else { return }
@@ -121,6 +147,11 @@ struct EditProfileView: View {
                                 titleVisibility: .visible) {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
+            }
+            .sheet(isPresented: $showMomentsPicker, onDismiss: {
+                showcase.moments = store.userProfile.showcase.moments
+            }) {
+                MomentsPicker()
             }
         }
     }
@@ -180,7 +211,7 @@ struct EditProfileView: View {
             limitedField("Languages you speak", text: $showcase.languages,
                          limit: ProfileShowcase.fieldLimit, icon: "character.bubble.fill")
 
-            Toggle("Show date of birth", isOn: $hasDateOfBirth.animation())
+            Toggle("Add birthday", isOn: $hasDateOfBirth.animation())
                 .font(.app(.body))
                 .tint(Theme.accent)
 
@@ -188,6 +219,9 @@ struct EditProfileView: View {
                 DatePicker("Birthday", selection: $dateOfBirth,
                            in: ...Date.now, displayedComponents: .date)
                     .font(.app(.body))
+                Text("Only month and day are shared, if enabled in Privacy & visibility.")
+                    .font(.app(.caption))
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -213,50 +247,66 @@ struct EditProfileView: View {
         }
     }
 
-    /// Per-section privacy. Sharing a profile link used to hand over the birthday, bio,
-    /// places and trip list with no way to withhold any of them; `profile_by_token`
-    /// enforces these server-side, so a hidden section never leaves the database.
-    private var visibilityCard: some View {
-        TripCard(title: "Shown on your shared profile", icon: "eye.fill") {
-            Toggle("Bio and travel notes", isOn: $visibility.bio)
-            Toggle("Home base, languages and travel style", isOn: $visibility.details)
-            Toggle("Where I've been and favorite place", isOn: $visibility.places)
-            Toggle("Badges", isOn: $visibility.badges)
-            Toggle("Moments", isOn: $visibility.moments)
-            Toggle("Bucket list", isOn: $visibility.bucketList)
-            Toggle("Trips", isOn: $visibility.trips)
-            Toggle("Birthday (month and day only)", isOn: $visibility.birthday)
+    private var visibleSectionCount: Int {
+        [
+            visibility.bio, visibility.details, visibility.places, visibility.badges,
+            visibility.moments, visibility.bucketList, visibility.trips, visibility.birthday,
+        ].filter { $0 }.count
+    }
 
-            Text("You always see everything on your own profile. These control what other people see when they open your link.")
-                .font(.app(.caption))
-                .foregroundStyle(.secondary)
+    /// Pushes `ProfilePrivacyView` so the 8 privacy toggles don't clutter the main form.
+    private var privacyCard: some View {
+        NavigationLink {
+            ProfilePrivacyView(visibility: $visibility)
+        } label: {
+            TripCard(title: "Privacy & visibility", icon: "eye.fill") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Control what friends see")
+                            .font(.app(.body))
+                            .foregroundStyle(Theme.ink)
+                        Text("\(visibleSectionCount) of 8 sections visible to friends")
+                            .font(.app(.caption))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.app(.footnote, .bold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(.rect)
+            }
         }
-        .font(.app(.body))
-        .tint(Theme.accent)
+        .buttonStyle(.plain)
     }
 
     /// The passport cover on the profile banner and the share card.
     private var coverCard: some View {
         TripCard(title: "Cover", icon: "book.closed.fill") {
             ProfileCoverBanner(cover: showcase.passportCover, height: 110)
-            HStack(spacing: 0) {
-                ForEach(ShareCardCover.allCases) { cover in
-                    let selected = cover == showcase.passportCover
-                    Button {
-                        showcase.cover = cover.rawValue
-                    } label: {
-                        Circle()
-                            .fill(cover.colors[1])
-                            .frame(width: 40, height: 40)
-                            .padding(3)
-                            .overlay(Circle().stroke(selected ? Theme.accent : .clear, lineWidth: 2.5))
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .contentShape(.rect)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(ShareCardCover.allCases) { cover in
+                        let selected = cover == showcase.passportCover
+                        Button {
+                            showcase.cover = cover.rawValue
+                        } label: {
+                            VStack(spacing: 4) {
+                                PassportCoverSwatch(cover: cover, isSelected: selected, compact: true)
+                                Text(cover.label)
+                                    .font(.app(.caption2, selected ? .semibold : nil))
+                                    .foregroundStyle(selected ? Theme.ink : .secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.top, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(cover.label)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(cover.label)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
+                .padding(.horizontal, 4)
             }
         }
     }
@@ -422,9 +472,11 @@ struct EditProfileView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.app(.body))
                             .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Remove")
+                    .accessibilityLabel("Remove \(place)")
                 }
             }
 
@@ -458,6 +510,25 @@ struct EditProfileView: View {
         }
     }
 
+    private var momentsCard: some View {
+        TripCard(title: "Moments", icon: "photo.stack.fill") {
+            HStack(spacing: 12) {
+                Text(showcase.moments.isEmpty
+                     ? "Pick photos from your trip feeds to show on your profile."
+                     : "^[\(showcase.moments.count) photo](inflect: true) selected")
+                    .font(.app(.subheadline))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button(showcase.moments.isEmpty ? "Choose" : "Edit") {
+                    showMomentsPicker = true
+                }
+                .font(.app(.subheadline, .semibold))
+                .frame(minHeight: 44)
+            }
+        }
+        .tint(Theme.accent)
+    }
+
     /// Places the user wants to go. Shown to friends only if they turn it on.
     private var bucketCard: some View {
         TripCard(title: "Bucket list", icon: "bookmark.fill") {
@@ -474,9 +545,11 @@ struct EditProfileView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.app(.body))
                             .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Remove")
+                    .accessibilityLabel("Remove \(place)")
                 }
             }
             if showcase.bucketList.count < ProfileShowcase.bucketLimit {
@@ -657,5 +730,35 @@ struct EditProfileView: View {
         let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
         let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: newSize)) }
         return resized.jpegData(compressionQuality: 0.8)
+    }
+}
+
+/// Dedicated per-section privacy controls pushed from `EditProfileView`.
+/// `profile_by_token` enforces these server-side so hidden sections never leave the database.
+private struct ProfilePrivacyView: View {
+    @Binding var visibility: ProfileVisibility
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Bio and travel notes", isOn: $visibility.bio)
+                Toggle("Home base, languages and travel style", isOn: $visibility.details)
+                Toggle("Where I've been and favorite place", isOn: $visibility.places)
+                Toggle("Badges", isOn: $visibility.badges)
+                Toggle("Moments", isOn: $visibility.moments)
+                Toggle("Bucket list", isOn: $visibility.bucketList)
+                Toggle("Trips", isOn: $visibility.trips)
+                Toggle("Birthday (month and day only)", isOn: $visibility.birthday)
+            } header: {
+                Text("Shown on your shared profile")
+            } footer: {
+                Text("You always see everything on your own profile. These control what other people see when they open your link.")
+            }
+        }
+        .tint(Theme.accent)
+        .scrollContentBackground(.hidden)
+        .background { AppBackground() }
+        .navigationTitle("Privacy & visibility")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

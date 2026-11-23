@@ -4,13 +4,17 @@ import Foundation
 
 private final class HTTPFixture: @unchecked Sendable {
     private let lock = NSLock()
-    private var responses: [Data]
+    private var responses: [(data: Data, status: Int)]
     private var requests: [URLRequest] = []
-    init(_ responses: [Data]) { self.responses = responses }
-    func next(_ request: URLRequest) -> Data {
+    init(_ responses: [Data], statuses: [Int] = []) {
+        self.responses = responses.enumerated().map { index, data in
+            (data, statuses.indices.contains(index) ? statuses[index] : 200)
+        }
+    }
+    func next(_ request: URLRequest) -> (data: Data, status: Int) {
         lock.withLock {
             requests.append(request)
-            return responses.isEmpty ? Data("[]".utf8) : responses.removeFirst()
+            return responses.isEmpty ? (Data("[]".utf8), 200) : responses.removeFirst()
         }
     }
     var received: [URLRequest] { lock.withLock { requests } }
@@ -30,10 +34,10 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let id = request.value(forHTTPHeaderField: "X-Fixture")!
         guard let fixture = Self.registry.get(id) else { client?.urlProtocol(self, didFailWithError: URLError(.unknown)); return }
-        let data = fixture.next(request)
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200,
+        let response = fixture.next(request)
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: response.status,
                             httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocol(self, didLoad: response.data)
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -59,6 +63,25 @@ final class RepositoryPaginationTests: XCTestCase {
 
     private func json(_ object: Any) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
 
+    func testCommunityPublishingRecoversAnAlreadyPublishedDraftAndListsByAuthor() async throws {
+        let guide = CommunityTripGuide.preview
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let row = try encoder.encode([guide])
+        let fixture = try HTTPFixture([json(["message": "Duplicate key"]), row, row], statuses: [409, 200, 200])
+        let (session, id) = session(fixture)
+        defer { session.invalidateAndCancel(); FixtureProtocol.registry.set(nil, id: id) }
+        let repository = CommunityTripsRepository(session: session)
+        let token = try token(guide.authorID)
+        let resumed = try await repository.insert(.init(guide: guide), authorID: guide.authorID, accessToken: token)
+        XCTAssertEqual(resumed, guide)
+        let page = try await repository.fetchPage(authorID: guide.authorID, accessToken: token)
+        XCTAssertEqual(page.guides, [guide])
+        XCTAssertEqual(fixture.received.map(\.httpMethod), ["POST", "GET", "GET"])
+        let authorFilter = "author_id=eq.\(guide.authorID.uuidString.lowercased())"
+        XCTAssertTrue(fixture.received.last?.url?.query?.contains(authorFilter) == true)
+    }
+
     func testCommunityCopyChecksVisibilityByIDWithSignedInAccount() async throws {
         let guideID = UUID()
         let fixture = try HTTPFixture([json([["id": guideID.uuidString]]), json([])])
@@ -76,6 +99,43 @@ final class RepositoryPaginationTests: XCTestCase {
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(auth)")
             XCTAssertEqual(request.url?.query, "select=id&id=eq.\(guideID.uuidString.lowercased())")
         }
+    }
+
+    func testCommunitySearchPagesAndFetchesBookmarksByID() async throws {
+        let first = CommunityTripGuide.preview
+        var second = first
+        second.id = UUID()
+        let timestamp = "2026-11-21T16:37:00.123456+00:00"
+        func row(_ guide: CommunityTripGuide) throws -> [String: Any] {
+            let data = try JSONEncoder().encode(guide)
+            var row = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            row["created_at"] = timestamp
+            return row
+        }
+        let fixture = try HTTPFixture([
+            json([row(first), row(second)]), json([row(second)]), json([row(first)]),
+        ])
+        let (session, id) = session(fixture)
+        defer { session.invalidateAndCancel(); FixtureProtocol.registry.set(nil, id: id) }
+        let repository = CommunityTripsRepository(session: session)
+        let filters = CommunityTripsRepository.Filters(days: 4...5, styles: ["Foodie"], maxBudgetUSD: 1_500)
+        let page = try await repository.fetchPage(search: "Lisbon", filters: filters, limit: 1, accessToken: nil)
+        XCTAssertEqual(page.guides.map(\.id), [first.id])
+        XCTAssertEqual(page.next?.createdAt, timestamp)
+        let next = try await repository.fetchPage(search: "Lisbon", filters: filters, before: page.next,
+                                                  limit: 1, accessToken: nil)
+        XCTAssertEqual(next.guides.map(\.id), [second.id])
+        XCTAssertNil(next.next)
+        let saved = try await repository.fetch(ids: [first.id], accessToken: "fixture")
+        XCTAssertEqual(saved.map(\.id), [first.id])
+        let requests = fixture.received
+        XCTAssertEqual(requests.count, 3)
+        let predicate = try XCTUnwrap(URLComponents(url: try XCTUnwrap(requests[0].url), resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "and" })?.value)
+        XCTAssertTrue(predicate.contains("days.gte.4,days.lte.5,style.in.(\"Foodie\"),budget_usd.lte.1500.0"))
+        XCTAssertTrue(requests[1].url!.absoluteString.contains("%2B"))
+        XCTAssertTrue(requests[1].url!.query!.contains("id.lt.\(first.id.uuidString.lowercased())"))
+        XCTAssertTrue(requests[2].url!.query!.contains("id=in.(\(first.id.uuidString.lowercased()))"))
     }
 
     func testSummaryRefreshReusesOnlyUnchangedServerDocuments() async throws {

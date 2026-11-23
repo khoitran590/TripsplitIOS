@@ -133,6 +133,7 @@ struct ContentView: View {
     /// dock while one is open so the two controls never overlap.
     @State private var isExploreDetailPresented = false
     @State private var store = TripStore()
+    @State private var communityTrips = CommunityTripsModel()
     @State private var auth = AuthStore()
     @State private var mapModel = ExploreMapModel()
     @State private var friends = FriendsStore()
@@ -333,6 +334,7 @@ struct ContentView: View {
             }
         }
         .environment(store)
+        .environment(communityTrips)
         .environment(auth)
         .environment(mapModel)
         .environment(friends)

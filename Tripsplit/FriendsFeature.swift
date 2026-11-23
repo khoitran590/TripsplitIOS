@@ -385,10 +385,44 @@ final class FriendsStore {
 
 // MARK: - Friends section (on the user's own profile)
 
+/// Surfaced near the top of the Profile tab whenever someone has sent a pending friend
+/// request, so it isn't buried below places and trips.
+struct IncomingFriendRequestsSection: View {
+    @Environment(FriendsStore.self) private var friends
+
+    var body: some View {
+        if !friends.incoming.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Friend requests")
+                        .font(.app(.title3, .bold))
+                        .foregroundStyle(Theme.ink)
+                    Text(verbatim: "\(friends.incoming.count)")
+                        .font(.app(.footnote, .semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+
+                ForEach(friends.incoming) { request in
+                    RequestRow(request: request)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .readableSurface(cornerRadius: Theme.cardRadius)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 /// Incoming requests + accepted friends, shown as a card on `ProfileDetailView`.
 /// Tapping a friend opens their full profile via `onOpenProfile`.
 struct FriendsSection: View {
     @Environment(FriendsStore.self) private var friends
+    /// Set to false when `IncomingFriendRequestsSection` is rendered higher on the page.
+    var showsIncomingRequests = true
     /// Called with a share token to present that person's profile.
     var onOpenProfile: (String) -> Void
 
@@ -417,6 +451,8 @@ struct FriendsSection: View {
                         .foregroundStyle(.primary)
                         .frame(width: 30, height: 30)
                         .background(Theme.fieldBackground, in: .circle)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("See all friends")
@@ -424,11 +460,13 @@ struct FriendsSection: View {
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
 
-            ForEach(friends.incoming) { request in
-                RequestRow(request: request)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .readableSurface(cornerRadius: Theme.cardRadius)
+            if showsIncomingRequests {
+                ForEach(friends.incoming) { request in
+                    RequestRow(request: request)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .readableSurface(cornerRadius: Theme.cardRadius)
+                }
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -552,8 +590,11 @@ private struct RequestRow: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 36, height: 36)
                         .background(.secondary.opacity(0.12), in: .circle)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Decline friend request")
                 Button {
                     busy = true
                     Task { await friends.respond(request, accept: true); busy = false }
@@ -563,8 +604,11 @@ private struct RequestRow: View {
                         .foregroundStyle(.white)
                         .frame(width: 36, height: 36)
                         .background(Theme.accent, in: .circle)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Accept friend request")
             }
         }
     }
@@ -788,6 +832,7 @@ struct SharedProfileView: View {
     @State private var profileToBlock: PublicProfile?
     @State private var safetyError: String?
     @State private var showPlanTrip = false
+    @State private var showSignIn = false
     /// The trip just created from "Plan a trip together", awaiting its invite.
     @State private var plannedTrip: Trip?
     @State private var inviteURL: URL?
@@ -839,7 +884,14 @@ struct SharedProfileView: View {
                 plannedTrip = trip
                 inviteURL = nil
                 inviteError = nil
+                Task { await createInvite(for: trip.id) }
             }
+        }
+        .sheet(isPresented: $showSignIn) {
+            AuthenticationSheet(reason: "Sign in to view this profile and connect with friends.")
+        }
+        .onChange(of: auth.isAuthenticated) { _, authenticated in
+            if authenticated { Task { await load() } }
         }
         .sheet(item: $reportTarget) { target in
             ReportContentView(target: target)
@@ -1044,6 +1096,19 @@ struct SharedProfileView: View {
                 .font(.app(.subheadline))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+            if !auth.isAuthenticated {
+                Button {
+                    showSignIn = true
+                } label: {
+                    Text("Sign In")
+                        .font(.app(.subheadline, .semibold))
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.plain)
+                .actionFill(tint: Theme.accent)
+            }
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

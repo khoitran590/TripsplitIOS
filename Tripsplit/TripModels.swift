@@ -239,6 +239,11 @@ nonisolated struct Trip: Identifiable, Codable, Equatable {
     /// the shared trip blob, every member sees the same wishlist pins on the map.
     var sharedMapPlaces: [SavedMapPlace] = []
 
+    /// IDs of feed posts pinned to the top of this trip's Feed tab for key logistics
+    /// (door codes, hotel addresses, polls). Stored with a default of `[]` so older
+    /// trips decode unchanged.
+    var pinnedFeedPostIDs: [UUID] = []
+
     init(
         id: UUID = UUID(),
         name: String,
@@ -257,7 +262,8 @@ nonisolated struct Trip: Identifiable, Codable, Equatable {
         allowMembersToPayForOthers: Bool = false,
         archivedBy: [Person.ID] = [],
         itinerary: Itinerary? = nil,
-        sharedMapPlaces: [SavedMapPlace] = []
+        sharedMapPlaces: [SavedMapPlace] = [],
+        pinnedFeedPostIDs: [UUID] = []
     ) {
         self.id = id
         self.name = name
@@ -277,11 +283,12 @@ nonisolated struct Trip: Identifiable, Codable, Equatable {
         self.archivedBy = archivedBy
         self.itinerary = itinerary
         self.sharedMapPlaces = sharedMapPlaces
+        self.pinnedFeedPostIDs = pinnedFeedPostIDs
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, currencyCode, creatorID, members, budgets, expenses, deletedExpenses, settlementRecords, comments
-        case location, startDate, endDate, coverImageURL, allowMembersToPayForOthers, archivedBy, itinerary, sharedMapPlaces
+        case location, startDate, endDate, coverImageURL, allowMembersToPayForOthers, archivedBy, itinerary, sharedMapPlaces, pinnedFeedPostIDs
     }
 
     // Custom decoder so trips saved before `settlementRecords` (and the new expense
@@ -306,6 +313,7 @@ nonisolated struct Trip: Identifiable, Codable, Equatable {
         archivedBy = try c.decodeIfPresent([Person.ID].self, forKey: .archivedBy) ?? []
         itinerary = try c.decodeIfPresent(Itinerary.self, forKey: .itinerary)
         sharedMapPlaces = try c.decodeIfPresent([SavedMapPlace].self, forKey: .sharedMapPlaces) ?? []
+        pinnedFeedPostIDs = try c.decodeIfPresent([UUID].self, forKey: .pinnedFeedPostIDs) ?? []
     }
 
     /// Whether `userID` has archived this trip for themselves.
