@@ -362,9 +362,16 @@ struct AddExpenseView: View {
 
     @MainActor
     private func handlePickedReceipt(_ pick: PhotosPickerItem) async {
-        guard let data = try? await pick.loadTransferable(type: Data.self),
-              let image = UIImage(data: data) else { return }
-        await processReceipt(image, originalData: data)
+        guard let data = try? await pick.loadTransferable(type: Data.self) else { return }
+        if let prepared = await UploadImagePreparation.preparedImage(
+            from: data,
+            maxPixelSize: 2_200,
+            compressionQuality: 0.75
+        ) {
+            await processReceipt(prepared.image, originalData: prepared.jpeg)
+        } else if let image = UIImage(data: data) {
+            await processReceipt(image, originalData: data)
+        }
     }
 
     /// Scans an image (from the photo picker or the live camera), populates the editable
@@ -396,6 +403,10 @@ struct AddExpenseView: View {
         uploadError = nil
         usedRateLimitedReceiptFallback = false
 
+        // Start the Storage upload concurrently with AI/Vision scanning so the upload
+        // completes in parallel instead of adding a second serial network round-trip.
+        let uploadTask = Task { await uploadReceipt(image, originalData: originalData) }
+
         isScanning = true
         let scan = await ReceiptScanner.scan(
             image,
@@ -423,9 +434,7 @@ struct AddExpenseView: View {
             draft.amountText = formatted(draft.grandTotal)
         }
 
-        // Upload in the background; the URL is attached on save (and the save path retries
-        // if this hasn't finished or failed by the time the user taps Save).
-        await uploadReceipt(image, originalData: originalData)
+        await uploadTask.value
     }
 
     /// Uploads the current receipt image to Supabase Storage, recording the public URL on
@@ -438,7 +447,10 @@ struct AddExpenseView: View {
             return
         }
         let preparedJPEG: Data?
-        if let originalData {
+        let alreadySized = max(image.size.width, image.size.height) <= 2_201
+        if let originalData, alreadySized, originalData.count <= 4_500_000 {
+            preparedJPEG = originalData
+        } else if let originalData {
             preparedJPEG = await UploadImagePreparation.jpegData(
                 from: originalData,
                 maxPixelSize: 2_200,

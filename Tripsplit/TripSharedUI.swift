@@ -402,7 +402,7 @@ struct AvatarView: View {
 
     var body: some View {
         Group {
-            if let data = imageData, let ui = UIImage(data: data) {
+            if let data = imageData, let ui = ProfileImageCache.image(for: data) {
                 Image(uiImage: ui)
                     .resizable()
                     .scaledToFill()
@@ -429,25 +429,82 @@ struct AvatarView: View {
     }
 }
 
+/// Shared in-memory cache of decoded profile `UIImage`s keyed by JPEG `Data` so
+/// `AvatarView` and `ProfileAvatar` never re-decode compressed bytes on every render.
+enum ProfileImageCache {
+    private static let cache: NSCache<NSData, UIImage> = {
+        let cache = NSCache<NSData, UIImage>()
+        cache.countLimit = 16
+        cache.totalCostLimit = 16 * 1_024 * 1_024
+        return cache
+    }()
+
+    static func image(for data: Data) -> UIImage? {
+        let key = data as NSData
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let image = decodedThumbnail(from: data, maxPixelSize: 320) ?? UIImage(data: data) else {
+            return nil
+        }
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
+        cache.setObject(image, forKey: key, cost: cost)
+        return image
+    }
+
+    private static func decodedThumbnail(from data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false,
+        ] as CFDictionary) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
+private enum MoneyFormatterCache {
+    private static let lock = NSLock()
+    private static var formatters: [String: NumberFormatter] = [:]
+
+    static func string(for value: Double, currencyCode code: String, locale: Locale = .current) -> String? {
+        let key = "\(code)|\(locale.identifier)"
+        lock.lock()
+        let formatter: NumberFormatter
+        if let cached = formatters[key] {
+            formatter = cached
+        } else {
+            let created = NumberFormatter()
+            created.numberStyle = .currency
+            created.locale = locale
+            created.currencyCode = code
+            created.currencySymbol = currencySymbol(code)
+            created.usesGroupingSeparator = true
+            if ["JPY", "KRW", "VND"].contains(code) {
+                created.minimumFractionDigits = 0
+                created.maximumFractionDigits = 0
+            } else {
+                created.minimumFractionDigits = 2
+                created.maximumFractionDigits = 2
+            }
+            if formatters.count >= 64 { formatters.removeAll(keepingCapacity: true) }
+            formatters[key] = created
+            formatter = created
+        }
+        let result = formatter.string(from: NSNumber(value: value))
+        lock.unlock()
+        return result
+    }
+}
+
 /// Formats a value with the user's grouping and decimal separators while keeping
 /// the trip's currency. Zero-decimal currencies do not show artificial cents.
 func money(_ value: Double, _ code: String) -> String {
-    let formatter = NumberFormatter()
-    formatter.numberStyle = .currency
-    formatter.locale = .current
-    formatter.currencyCode = code
-    formatter.currencySymbol = currencySymbol(code)
-    formatter.usesGroupingSeparator = true
-
-    if ["JPY", "KRW", "VND"].contains(code) {
-        formatter.minimumFractionDigits = 0
-        formatter.maximumFractionDigits = 0
-    } else {
-        formatter.minimumFractionDigits = 2
-        formatter.maximumFractionDigits = 2
-    }
-
-    return formatter.string(from: NSNumber(value: value))
+    MoneyFormatterCache.string(for: value, currencyCode: code)
         ?? "\(currencySymbol(code))\(value.formatted(.number.precision(.fractionLength(0...2))))"
 }
 

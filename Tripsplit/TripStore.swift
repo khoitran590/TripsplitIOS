@@ -64,6 +64,7 @@ final class TripStore {
     var currentUser: Person
     var trips: [Trip]
     var blockedUserIDs: Set<UUID> = []
+    @ObservationIgnored var hasLoadedBlockedUsers = false
 
     /// The signed-in user's profile photo, persisted across launches as JPEG data.
     var profileImageData: Data?
@@ -206,6 +207,13 @@ final class TripStore {
         "tripsplit.profile.\(userID.uuidString)"
     }
 
+    /// Stores the signed-in user's avatar bytes on disk instead of inside `UserDefaults`,
+    /// keeping the preferences plist small and fast to rewrite on bookmark/showcase edits.
+    nonisolated private static func profileImageCacheURL(for userID: UUID) -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return caches.appendingPathComponent("profile-avatar-\(userID.uuidString.lowercased()).jpg")
+    }
+
     init() {
         currentUser = Person(name: "", color: Color(hex: 0x6366F1))
         profileImageData = nil
@@ -328,6 +336,10 @@ final class TripStore {
             if FileManager.default.fileExists(atPath: url.path) {
                 try FileManager.default.removeItem(at: url)
             }
+            let avatarURL = Self.profileImageCacheURL(for: userID)
+            if FileManager.default.fileExists(atPath: avatarURL.path) {
+                try FileManager.default.removeItem(at: avatarURL)
+            }
         } catch {
             BackendSecurity.log("Trip cache purge failed", error: error)
         }
@@ -342,12 +354,19 @@ final class TripStore {
         }
     }
 
-    /// Writes the full profile (name, photo, avatar path, birthday, bio, places) to
-    /// UserDefaults keyed by user UUID, so it survives relaunches and account switches.
+    /// Writes the full profile (name, avatar path, birthday, bio, places) to UserDefaults
+    /// keyed by user UUID, while keeping the raw avatar JPEG in a separate Caches file so
+    /// UserDefaults never rewrites multi-hundred-KB image blobs on bookmark/showcase edits.
     private func persistLocalProfile() {
+        let avatarFile = Self.profileImageCacheURL(for: currentUser.id)
+        if let profileImageData {
+            try? profileImageData.write(to: avatarFile, options: [.atomic, .completeFileProtection])
+        } else if FileManager.default.fileExists(atPath: avatarFile.path) {
+            try? FileManager.default.removeItem(at: avatarFile)
+        }
         let stored = StoredProfile(
             name: currentUser.name,
-            imageData: profileImageData,
+            imageData: nil,
             avatarURL: currentUser.avatarURL,
             dateOfBirth: userProfile.dateOfBirth,
             bio: userProfile.bio,
@@ -566,8 +585,13 @@ final class TripStore {
 
     private static func loadProfile(for userID: UUID) -> StoredProfile? {
         let key = profileKey(for: userID)
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(StoredProfile.self, from: data)
+        guard let data = UserDefaults.standard.data(forKey: key),
+              var decoded = try? JSONDecoder().decode(StoredProfile.self, from: data) else { return nil }
+        if decoded.imageData == nil,
+           let diskAvatar = try? Data(contentsOf: profileImageCacheURL(for: userID)) {
+            decoded.imageData = diskAvatar
+        }
+        return decoded
     }
 
     /// Active (non-archived) trips available on this device. Cloud loads are already
@@ -589,6 +613,20 @@ final class TripStore {
     func recordTripVisit(_ id: Trip.ID) {
         guard myTrips.contains(where: { $0.id == id }) else { return }
         UserDefaults.standard.set(id.uuidString, forKey: "tripsplit.lastVisitedTrip.\(currentUser.id.uuidString.lowercased())")
+    }
+
+    /// Number of pending repayment records across active trips waiting on the current
+    /// user (as creditor) to confirm.
+    var pendingSettlementConfirmationsCount: Int {
+        let me = currentUser.id
+        var count = 0
+        for trip in myTrips {
+            for settlement in trip.settlements() where settlement.to.id == me {
+                let key = "\(settlement.from.id.uuidString)->\(settlement.to.id.uuidString)"
+                count += (trip.settlementRecords[key] ?? []).filter { $0.status == .pending }.count
+            }
+        }
+        return count
     }
 
 
@@ -724,6 +762,13 @@ final class TripStore {
         var convertedSpent: Double? = nil
     }
 
+    struct HomeTripSummary {
+        let budget: Double
+        let spent: Double
+        let owedByMe: Double
+        let owedToMe: Double
+    }
+
     struct HomeTotals {
         var budget = 0.0, spent = 0.0, youOwe = 0.0, owedToYou = 0.0
         var unavailableCurrencies: Set<String> = []
@@ -731,6 +776,7 @@ final class TripStore {
         var totalTripCount = 0
         var budgetTrips: [HomeBudgetTrip] = []
         var settlementTripIDs: [Trip.ID] = []
+        var tripSummaries: [Trip.ID: HomeTripSummary] = [:]
         var available: Double { SplitEngine.roundToTwo(budget - spent) }
     }
 
@@ -769,12 +815,16 @@ final class TripStore {
             }
 
             var hasOpenSettlement = false
+            var nativeOwedByMe = 0.0
+            var nativeOwedToMe = 0.0
             for s in trip.settlements() {
                 let key = "\(s.from.id.uuidString)->\(s.to.id.uuidString)"
                 let confirmed = (trip.settlementRecords[key] ?? [])
                     .filter { $0.status == .confirmed }
                     .reduce(0.0) { $0 + $1.amount }
                 let remaining = max(0, SplitEngine.roundToTwo(s.amount - confirmed))
+                if s.from.id == me { nativeOwedByMe += remaining }
+                if s.to.id == me { nativeOwedToMe += remaining }
                 if remaining > 0.005 && (s.from.id == me || s.to.id == me) {
                     hasOpenSettlement = true
                 }
@@ -785,6 +835,12 @@ final class TripStore {
                 if s.from.id == me { totals.youOwe += converted }
                 if s.to.id == me { totals.owedToYou += converted }
             }
+            totals.tripSummaries[trip.id] = HomeTripSummary(
+                budget: nativeBudget,
+                spent: nativeSpent,
+                owedByMe: nativeOwedByMe,
+                owedToMe: nativeOwedToMe
+            )
             if hasOpenSettlement {
                 totals.settlementTripIDs.append(trip.id)
             }
@@ -1243,6 +1299,26 @@ final class TripStore {
         for trip in localOnly { persist(trip) }
     }
 
+    /// Ensures loaded trips carry the current user's authoritative display name and avatar
+    /// path when `loadProfileFromCloud()` and `loadFromCloud()` run concurrently at launch.
+    func reconcileCurrentUserOnTrips() {
+        guard !currentUser.name.isEmpty || currentUser.avatarURL != nil else { return }
+        let me = currentUser.id
+        for index in trips.indices {
+            if let memberIndex = trips[index].members.firstIndex(where: { $0.id == me }) {
+                let stored = trips[index].members[memberIndex]
+                if (!currentUser.name.isEmpty && stored.name != currentUser.name)
+                    || stored.avatarURL != currentUser.avatarURL {
+                    if !currentUser.name.isEmpty {
+                        trips[index].members[memberIndex].name = currentUser.name
+                    }
+                    trips[index].members[memberIndex].avatarURL = currentUser.avatarURL
+                    persist(trips[index])
+                }
+            }
+        }
+    }
+
     /// Pushes a single shared trip (members, budgets, and expenses) to Supabase, updating
     /// `syncState` so the UI can show progress and surface failures.
     private func persist(_ trip: Trip) {
@@ -1439,40 +1515,58 @@ final class TripStore {
     /// Signed image URLs keyed by storage path, with the time they should be refreshed
     /// (kept under the server-side expiry so a cached URL never hands back an expired link).
     @ObservationIgnored private var signedURLCache: [String: (url: URL, refreshAfter: Date)] = [:]
-    @ObservationIgnored private var signedURLTasks: [String: Task<URL?, Never>] = [:]
+    @ObservationIgnored private var pendingSignBatch: [String: [CheckedContinuation<URL?, Never>]] = [:]
+    @ObservationIgnored private var signBatchDrainTask: Task<Void, Never>?
+    @ObservationIgnored private var signedURLGeneration = 0
 
     /// Resolves a stored image reference (a storage path, or a legacy public/signed URL)
-    /// into a currently-valid signed URL for display. Cached in-memory so repeated views of
-    /// the same avatar/cover don't re-sign every render. Returns `nil` if signing fails
-    /// (offline, signed out) so callers fall back to a placeholder.
+    /// into a currently-valid signed URL for display. Concurrent requests within a short
+    /// coalescing window are signed in a single Supabase batch POST instead of fanning out.
     func signedImageURL(for stored: String) async -> URL? {
         let path = ReceiptStorage.storagePath(from: stored)
         guard !path.isEmpty else { return nil }
         if let cached = signedURLCache[path], cached.refreshAfter > Date() {
             return cached.url
         }
-        if let task = signedURLTasks[path] {
-            return await task.value
-        }
-        let task = Task<URL?, Never> {
-            guard let accessToken = try? await self.authorizedAccessToken() else { return nil }
-            do {
-                let url = try await self.withFreshTokenIfNeeded(initialToken: accessToken) { token in
-                    try await ReceiptStorage.shared.signedURL(path: path, expiresIn: 3600, accessToken: token)
+        return await withCheckedContinuation { continuation in
+            pendingSignBatch[path, default: []].append(continuation)
+            guard signBatchDrainTask == nil else { return }
+            let generation = signedURLGeneration
+            signBatchDrainTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(15))
+                guard let self, self.signedURLGeneration == generation else { return }
+                let batch = self.pendingSignBatch
+                self.pendingSignBatch = [:]
+                self.signBatchDrainTask = nil
+                guard !batch.isEmpty else { return }
+
+                let paths = Array(batch.keys)
+                var resolved: [String: URL] = [:]
+                if let accessToken = try? await self.authorizedAccessToken() {
+                    resolved = (try? await self.withFreshTokenIfNeeded(initialToken: accessToken) { token in
+                        try await ReceiptStorage.shared.signedURLs(
+                            paths: paths,
+                            expiresIn: 3600,
+                            accessToken: token
+                        )
+                    }) ?? [:]
                 }
-                await MainActor.run {
-                    // Refresh a little before the 1-hour expiry so an in-flight load never 400s.
-                    self.signedURLCache[path] = (url, Date().addingTimeInterval(50 * 60))
+
+                let isCurrentGeneration = self.signedURLGeneration == generation && !Task.isCancelled
+                if isCurrentGeneration {
+                    let refreshAfter = Date().addingTimeInterval(50 * 60)
+                    for (batchPath, url) in resolved {
+                        self.signedURLCache[batchPath] = (url, refreshAfter)
+                    }
                 }
-                return url
-            } catch {
-                return nil
+                for (batchPath, waiters) in batch {
+                    let url = isCurrentGeneration ? resolved[batchPath] : nil
+                    for waiter in waiters {
+                        waiter.resume(returning: url)
+                    }
+                }
             }
         }
-        signedURLTasks[path] = task
-        let url = await task.value
-        signedURLTasks[path] = nil
-        return url
     }
 
     /// Returns a cover as a UIKit image for editing. Reuses the stable-path cache
@@ -1485,12 +1579,20 @@ final class TripStore {
         return await ImageCache.shared.download(from: url, for: path)
     }
 
-    /// Clears expired signed URL entries and completed coalescing tasks when the account
+    /// Clears expired signed URL entries and queued batch tasks when the account
     /// changes, so a new user never waits on or reuses another account's image signing.
     private func resetSignedImageURLs() {
+        signedURLGeneration += 1
         signedURLCache = [:]
-        signedURLTasks.values.forEach { $0.cancel() }
-        signedURLTasks = [:]
+        signBatchDrainTask?.cancel()
+        signBatchDrainTask = nil
+        let stranded = pendingSignBatch
+        pendingSignBatch = [:]
+        for waiters in stranded.values {
+            for waiter in waiters {
+                waiter.resume(returning: nil)
+            }
+        }
     }
 
     // Internal (not private): the trip-feed extension in FeedFeature.swift runs its
@@ -1662,6 +1764,7 @@ final class TripStore {
         feedPostsByTrip = [:]
         feedNextCursors = [:]
         feedRequests = [:]
+        hasLoadedBlockedUsers = false
     }
 
     var feedPostsByTrip: [Trip.ID: [FeedPost]] = [:]

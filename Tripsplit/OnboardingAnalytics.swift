@@ -6,6 +6,9 @@ struct OnboardingEvent: Codable, Equatable {
     enum Name: String, Codable {
         case setupStarted = "setup_started", setupCompleted = "setup_completed"
         case setupSkipped = "setup_skipped", setupDeferred = "setup_deferred"
+        case quickStartSelected = "quick_start_selected"
+        case practiceCompleted = "practice_completed"
+        case checklistCompleted = "checklist_completed"
         case guideOpened = "guide_opened", guideTopicOpened = "guide_topic_opened"
         case guideTopicCompleted = "guide_topic_completed", guideAction = "guide_action"
         case guideDismissed = "guide_dismissed", returnDismissed = "return_dismissed"

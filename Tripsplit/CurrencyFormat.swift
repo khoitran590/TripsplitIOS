@@ -18,6 +18,24 @@ func currencySymbol(_ code: String) -> String {
 
 let supportedCurrencies = ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CNY", "KRW", "THB", "SGD", "VND", "INR"]
 
+enum DefaultCurrency {
+    static let storageKey = "displayCurrency"
+
+    /// Resolves the device locale's currency when supported by TripSplit, otherwise USD.
+    nonisolated static func preferredCode(for locale: Locale = .current) -> String {
+        if let code = locale.currency?.identifier.uppercased(), supportedCurrencies.contains(code) {
+            return code
+        }
+        return "USD"
+    }
+
+    /// Seeds `displayCurrency` once on first launch when the user has not chosen one yet.
+    static func seedIfNeeded(defaults: UserDefaults = .standard, locale: Locale = .current) {
+        guard defaults.string(forKey: storageKey) == nil else { return }
+        defaults.set(preferredCode(for: locale), forKey: storageKey)
+    }
+}
+
 /// Colors assigned to newly added trip members, in rotation.
 /// Muted, harmonized hues for member avatars — distinguishable but calm, since a
 /// trip screen can show a dozen avatars at once (rendered as soft tints by

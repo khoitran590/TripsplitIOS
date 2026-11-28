@@ -40,6 +40,7 @@ enum LegalAcceptance {
 /// A non-blocking notice above the app's content. It is a banner rather than a sheet so
 /// it can't collide with the onboarding, invitation and profile sheets the root presents.
 struct LegalUpdateBanner: View {
+    var onAcknowledge: (() -> Void)? = nil
     @Environment(AuthStore.self) private var auth
     @Environment(TripStore.self) private var store
     @State private var acknowledgedVersion: String?
@@ -67,6 +68,7 @@ struct LegalUpdateBanner: View {
                     Button("OK") {
                         LegalAcceptance.acknowledge(userID: store.currentUser.id)
                         acknowledgedVersion = LegalAcceptance.currentVersion
+                        onAcknowledge?()
                     }
                     .fontWeight(.semibold)
                 }

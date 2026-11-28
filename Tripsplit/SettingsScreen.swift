@@ -578,17 +578,3 @@ struct ProfileAvatar: View {
         .clipShape(cornerRadius.map { AnyShape(.rect(cornerRadius: $0)) } ?? AnyShape(.circle))
     }
 }
-
-/// A tiny in-memory cache of decoded profile images, keyed by the raw JPEG bytes, so the
-/// same photo isn't re-decoded each time an avatar view re-renders.
-private enum ProfileImageCache {
-    private static let cache = NSCache<NSData, UIImage>()
-
-    static func image(for data: Data) -> UIImage? {
-        let key = data as NSData
-        if let cached = cache.object(forKey: key) { return cached }
-        guard let image = UIImage(data: data) else { return nil }
-        cache.setObject(image, forKey: key)
-        return image
-    }
-}

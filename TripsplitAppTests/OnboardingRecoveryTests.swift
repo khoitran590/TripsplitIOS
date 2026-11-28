@@ -236,4 +236,109 @@ final class OnboardingRecoveryTests: XCTestCase {
         XCTAssertTrue(restored.delete())
         XCTAssertNil(first.load())
     }
+
+    func testDefaultCurrencyResolvesSupportedLocaleAndSeedsOnce() {
+        XCTAssertEqual(DefaultCurrency.preferredCode(for: Locale(identifier: "en_GB")), "GBP")
+        XCTAssertEqual(DefaultCurrency.preferredCode(for: Locale(identifier: "ja_JP")), "JPY")
+        XCTAssertEqual(DefaultCurrency.preferredCode(for: Locale(identifier: "en_US")), "USD")
+        XCTAssertEqual(DefaultCurrency.preferredCode(for: Locale(identifier: "is_IS")), "USD")
+
+        DefaultCurrency.seedIfNeeded(defaults: defaults, locale: Locale(identifier: "en_GB"))
+        XCTAssertEqual(defaults.string(forKey: DefaultCurrency.storageKey), "GBP")
+
+        // A user-selected currency must not be overwritten by subsequent launches.
+        defaults.set("EUR", forKey: DefaultCurrency.storageKey)
+        DefaultCurrency.seedIfNeeded(defaults: defaults, locale: Locale(identifier: "ja_JP"))
+        XCTAssertEqual(defaults.string(forKey: DefaultCurrency.storageKey), "EUR")
+    }
+
+    func testPasswordStrengthMatchesEightCharacterRule() {
+        XCTAssertFalse(BackendSecurity.isStrongPassword("1234567"))
+        XCTAssertTrue(BackendSecurity.isStrongPassword("12345678"))
+    }
+
+    func testRootTopBannerResolvesStrictPriorityOrder() {
+        XCTAssertEqual(
+            RootTopBanner.resolve(
+                showSyncFailure: true, hasPendingInvitation: true, showLegalUpdate: true,
+                hasReturningSummary: true, showResumeSetup: true, showProfileSync: true
+            ),
+            .syncFailure
+        )
+        XCTAssertEqual(
+            RootTopBanner.resolve(
+                showSyncFailure: false, hasPendingInvitation: true, showLegalUpdate: true,
+                hasReturningSummary: true, showResumeSetup: true, showProfileSync: true
+            ),
+            .pendingInvitation
+        )
+        XCTAssertEqual(
+            RootTopBanner.resolve(
+                showSyncFailure: false, hasPendingInvitation: false, showLegalUpdate: true,
+                hasReturningSummary: true, showResumeSetup: true, showProfileSync: true
+            ),
+            .legalUpdate
+        )
+        XCTAssertEqual(
+            RootTopBanner.resolve(
+                showSyncFailure: false, hasPendingInvitation: false, showLegalUpdate: false,
+                hasReturningSummary: true, showResumeSetup: true, showProfileSync: true
+            ),
+            .returningUser
+        )
+        XCTAssertEqual(
+            RootTopBanner.resolve(
+                showSyncFailure: false, hasPendingInvitation: false, showLegalUpdate: false,
+                hasReturningSummary: false, showResumeSetup: true, showProfileSync: true
+            ),
+            .resumeSetup
+        )
+        XCTAssertEqual(
+            RootTopBanner.resolve(
+                showSyncFailure: false, hasPendingInvitation: false, showLegalUpdate: false,
+                hasReturningSummary: false, showResumeSetup: false, showProfileSync: true
+            ),
+            .profileSync
+        )
+        XCTAssertNil(
+            RootTopBanner.resolve(
+                showSyncFailure: false, hasPendingInvitation: false, showLegalUpdate: false,
+                hasReturningSummary: false, showResumeSetup: false, showProfileSync: false
+            )
+        )
+    }
+
+    func testPendingSettlementConfirmationsCountOnlyCountsPendingCreditorRecords() {
+        let store = TripStore()
+        let me = store.currentUser
+        let friend = Person(name: "Sam", color: .orange)
+        let key = "\(friend.id.uuidString)->\(me.id.uuidString)"
+        let trip = Trip(
+            name: "Kyoto",
+            currencyCode: "USD",
+            creatorID: me.id,
+            members: [me, friend],
+            budgets: [:],
+            expenses: [
+                Expense(title: "Ramen", amount: 40, payerID: me.id, participantIDs: [me.id, friend.id], date: date)
+            ],
+            settlementRecords: [
+                key: [
+                    SettlementRecord(amount: 10, method: .cash, note: "", status: .pending, date: date),
+                    SettlementRecord(amount: 5, method: .cash, note: "", status: .confirmed, date: date),
+                    SettlementRecord(amount: 5, method: .cash, note: "", status: .rejected, date: date),
+                ]
+            ]
+        )
+        store.trips = [trip]
+        XCTAssertEqual(store.pendingSettlementConfirmationsCount, 1)
+    }
+
+    func testQuickGuideIncludesUnifiedPlanningTopicAndAnalyticsEventNames() {
+        XCTAssertTrue(QuickGuideTopic.allCases.contains(.planning))
+        XCTAssertEqual(QuickGuideTopic.planning.rawValue, "planning")
+        XCTAssertEqual(OnboardingEvent.Name.quickStartSelected.rawValue, "quick_start_selected")
+        XCTAssertEqual(OnboardingEvent.Name.practiceCompleted.rawValue, "practice_completed")
+        XCTAssertEqual(OnboardingEvent.Name.checklistCompleted.rawValue, "checklist_completed")
+    }
 }

@@ -175,20 +175,17 @@ enum ReceiptParser {
     }
 
     /// Compresses the picked receipt enough for a JSON request while preserving enough
-    /// detail for Claude or Gemini to read item rows.
+    /// detail for Claude or Gemini to read item rows. Resizes oversized camera photos
+    /// first so we don't waste 5 full-resolution JPEG encodes before downsizing.
     static func jpegData(for image: UIImage) -> Data? {
-        let candidates = [image, resizedImageIfNeeded(image)].compactMap { $0 }
-        for candidate in candidates {
-            for quality in stride(from: 0.82, through: 0.42, by: -0.10) {
-                if let data = candidate.jpegData(compressionQuality: CGFloat(quality)), data.count <= maxImageBytes {
-                    return data
-                }
-            }
-        }
-        for candidate in candidates {
-            if let data = candidate.jpegData(compressionQuality: 0.35), data.count <= maxImageBytes {
+        let candidate = resizedImageIfNeeded(image) ?? image
+        for quality in stride(from: 0.82, through: 0.42, by: -0.10) {
+            if let data = candidate.jpegData(compressionQuality: CGFloat(quality)), data.count <= maxImageBytes {
                 return data
             }
+        }
+        if let data = candidate.jpegData(compressionQuality: 0.35), data.count <= maxImageBytes {
+            return data
         }
         return nil
     }
@@ -436,7 +433,7 @@ enum ReceiptScanner {
                 // better to OCR the full frame than a fragment of it.
                 let area = corrected.extent.width * corrected.extent.height
                 guard area > size.width * size.height * 0.15,
-                      let output = CIContext().createCGImage(corrected, from: corrected.extent) else {
+                      let output = sharedCIContext.createCGImage(corrected, from: corrected.extent) else {
                     continuation.resume(returning: nil)
                     return
                 }
@@ -929,6 +926,80 @@ actor ReceiptStorage {
         return signed
     }
 
+    /// Batch-signs multiple private storage object paths in a single HTTP request so grids
+    /// of avatars, covers, and feed photos don't fan out into dozens of individual POSTs.
+    func signedURLs(paths: [String], expiresIn: Int = 3600, accessToken: String) async throws -> [String: URL] {
+        var uniqueSafePaths: [String] = []
+        var seen: Set<String> = []
+        for path in paths where BackendSecurity.isSafeStoragePath(path) {
+            if seen.insert(path).inserted {
+                uniqueSafePaths.append(path)
+            }
+        }
+        guard !uniqueSafePaths.isEmpty else { return [:] }
+        if uniqueSafePaths.count == 1, let single = uniqueSafePaths.first {
+            let url = try await signedURL(path: single, expiresIn: expiresIn, accessToken: accessToken)
+            return [single: url]
+        }
+        guard SupabaseConfig.isConfigured,
+              let url = URL(string: "\(SupabaseConfig.url)/storage/v1/object/sign/\(bucket)") else {
+            throw AuthError(message: "Supabase isn't configured.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(SupabaseConfig.anonKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "expiresIn": expiresIn,
+            "paths": uniqueSafePaths,
+        ])
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AuthError(message: "Couldn't load images.")
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw AuthError(
+                message: ReceiptStorage.messageField(from: body) ?? "Couldn't authorize image URLs.",
+                statusCode: http.statusCode
+            )
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            // Fall back to individual signing if an environment doesn't support batch sign.
+            var fallback: [String: URL] = [:]
+            for path in uniqueSafePaths {
+                if let signed = try? await signedURL(path: path, expiresIn: expiresIn, accessToken: accessToken) {
+                    fallback[path] = signed
+                }
+            }
+            return fallback
+        }
+
+        struct BatchSignItem: Decodable {
+            let path: String?
+            let signedURL: String?
+            let error: String?
+        }
+        guard let items = try? JSONDecoder().decode([BatchSignItem].self, from: data) else {
+            return [:]
+        }
+        var resolved: [String: URL] = [:]
+        resolved.reserveCapacity(items.count)
+        for item in items {
+            guard let path = item.path,
+                  item.error == nil,
+                  let rawSigned = item.signedURL,
+                  !rawSigned.isEmpty else { continue }
+            let relative = rawSigned.hasPrefix("/") ? rawSigned : "/\(rawSigned)"
+            if let fullURL = URL(string: "\(SupabaseConfig.url)/storage/v1\(relative)") {
+                resolved[path] = fullURL
+            }
+        }
+        return resolved
+    }
+
     /// Normalizes a stored image reference to a bare storage path. Accepts a bare path, a
     /// legacy public URL (`…/object/public/receipts/<path>`), or a signed URL
     /// (`…/object/sign/receipts/<path>?token=…`), so old rows keep resolving after the
@@ -969,6 +1040,9 @@ actor ImageCache {
     /// Paths already re-downloaded this launch (no need to revalidate again).
     private var refreshedPaths: Set<String> = []
     private var downloadTasks: [String: (id: UUID, task: Task<UIImage?, Never>)] = [:]
+    private var diskLoadTasks: [String: (id: UUID, task: Task<UIImage?, Never>)] = [:]
+    private var cacheEpoch = 0
+    private var pathEpochs: [String: Int] = [:]
     private let loader: @Sendable (URL) async -> Data?
     private let directory: URL
     private var didPruneDisk = false
@@ -983,6 +1057,7 @@ actor ImageCache {
     private let maxDownloadBytes = 16 * 1_024 * 1_024
     private let maxDecodedPixelSize = 1_600
     private let maxDiskAge: TimeInterval = 30 * 24 * 60 * 60
+    private let mutableRevalidationInterval: TimeInterval = 5 * 60
 
     init(directory: URL? = nil, loader: (@Sendable (URL) async -> Data?)? = nil) {
         self.loader = loader ?? { url in
@@ -1007,25 +1082,69 @@ actor ImageCache {
         directory.appendingPathComponent(path.replacingOccurrences(of: "/", with: "_"))
     }
 
-    /// The cached image for a path — memory first, then disk (promoting to memory).
-    func image(for path: String) -> UIImage? {
+    /// The cached image for a path — memory first, then off-actor disk decode (promoting to memory).
+    func image(for path: String) async -> UIImage? {
         if let hit = memory.object(forKey: path as NSString) { return hit }
         pruneDiskIfNeeded()
-        guard let data = try? Data(contentsOf: fileURL(for: path)),
-              data.count <= maxDownloadBytes,
-              let image = Self.decodedImage(from: data, maxPixelSize: maxDecodedPixelSize) else { return nil }
-        memory.setObject(image, forKey: path as NSString, cost: Self.memoryCost(of: image))
-        return image
+        if let pending = diskLoadTasks[path] { return await pending.task.value }
+
+        let id = UUID()
+        let startCacheEpoch = cacheEpoch
+        let startPathEpoch = pathEpochs[path, default: 0]
+        let file = fileURL(for: path)
+        let maxBytes = maxDownloadBytes
+        let pixelSize = maxDecodedPixelSize
+
+        let task = Task<UIImage?, Never> {
+            let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let data = try? Data(contentsOf: file),
+                      data.count <= maxBytes else { return nil }
+                return Self.decodedImage(from: data, maxPixelSize: pixelSize)
+            }.value
+            guard !Task.isCancelled,
+                  self.cacheEpoch == startCacheEpoch,
+                  self.pathEpochs[path, default: 0] == startPathEpoch,
+                  let decoded else { return nil }
+            if let existing = self.memory.object(forKey: path as NSString) {
+                return existing
+            }
+            self.memory.setObject(decoded, forKey: path as NSString, cost: Self.memoryCost(of: decoded))
+            return decoded
+        }
+        diskLoadTasks[path] = (id, task)
+        let result = await task.value
+        if diskLoadTasks[path]?.id == id { diskLoadTasks[path] = nil }
+        return result
     }
 
-    /// Whether a cached path should be revalidated (true at most once per launch).
-    func needsRefresh(_ path: String) -> Bool { !refreshedPaths.contains(path) }
+    /// Feed post attachments (`<userID>/feed-<postID>-<index>.jpg`) are immutable once uploaded,
+    /// unlike `profile.jpg`, `cover-<tripID>.jpg`, or `<expenseID>.jpg`.
+    nonisolated private static func isImmutableStoragePath(_ path: String) -> Bool {
+        path.contains("/feed-")
+    }
+
+    /// Whether a cached path should be revalidated (true at most once per launch for mutable
+    /// objects, and false for immutable feed photos or recently fetched disk entries).
+    func needsRefresh(_ path: String) -> Bool {
+        if refreshedPaths.contains(path) { return false }
+        let file = fileURL(for: path)
+        if Self.isImmutableStoragePath(path), FileManager.default.fileExists(atPath: file.path) {
+            refreshedPaths.insert(path)
+            return false
+        }
+        if let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+           Date().timeIntervalSince(modified) < mutableRevalidationInterval {
+            refreshedPaths.insert(path)
+            return false
+        }
+        return true
+    }
 
     /// Downloads the object at `url` and caches it under `path`. Returns nil on any
     /// network/decode failure so callers keep whatever they were already showing.
     func download(from url: URL, for path: String) async -> UIImage? {
         if let pending = downloadTasks[path] { return await pending.task.value }
-        if refreshedPaths.contains(path), let hit = image(for: path) { return hit }
+        if refreshedPaths.contains(path), let hit = await image(for: path) { return hit }
         let id = UUID()
         let task = Task { await downloadAndCache(from: url, for: path, operationID: id) }
         downloadTasks[path] = (id, task)
@@ -1034,13 +1153,18 @@ actor ImageCache {
         return image
     }
 
-    /// A single actor-isolated operation owns decoding and disk writes. Eviction or
-    /// sign-out invalidates its ID even if the transport ignores cancellation.
+    /// A single actor-coordinated operation owns cache updates and disk writes while decoding
+    /// runs off the actor's serial executor. Eviction or sign-out invalidates its ID even if
+    /// the transport ignores cancellation.
     private func downloadAndCache(from url: URL, for path: String, operationID: UUID) async -> UIImage? {
         let data = await loader(url)
         guard !Task.isCancelled, downloadTasks[path]?.id == operationID else { return nil }
-        guard let data, data.count <= maxDownloadBytes,
-              let image = Self.decodedImage(from: data, maxPixelSize: maxDecodedPixelSize) else { return nil }
+        guard let data, data.count <= maxDownloadBytes else { return nil }
+        let pixelSize = maxDecodedPixelSize
+        let image = await Task.detached(priority: .userInitiated) {
+            Self.decodedImage(from: data, maxPixelSize: pixelSize)
+        }.value
+        guard !Task.isCancelled, downloadTasks[path]?.id == operationID, let image else { return nil }
         refreshedPaths.insert(path)
         memory.setObject(image, forKey: path as NSString, cost: Self.memoryCost(of: image))
 
@@ -1061,9 +1185,12 @@ actor ImageCache {
 
     /// Purges all private media when the account signs out or is deleted.
     func removeAll() {
+        cacheEpoch += 1
         memory.removeAllObjects()
         downloadTasks.values.forEach { $0.task.cancel() }
         downloadTasks = [:]
+        diskLoadTasks.values.forEach { $0.task.cancel() }
+        diskLoadTasks = [:]
         refreshedPaths = []
         try? FileManager.default.removeItem(at: directory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1077,10 +1204,13 @@ actor ImageCache {
 
     /// Drops a path's cached copies so the next view re-downloads the current object.
     func evict(_ path: String) {
+        pathEpochs[path, default: 0] += 1
         memory.removeObject(forKey: path as NSString)
         refreshedPaths.remove(path)
         downloadTasks[path]?.task.cancel()
         downloadTasks[path] = nil
+        diskLoadTasks[path]?.task.cancel()
+        diskLoadTasks[path] = nil
         let url = fileURL(for: path)
         let removedBytes = Self.fileSize(at: url)
         try? FileManager.default.removeItem(at: url)

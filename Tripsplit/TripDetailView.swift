@@ -18,6 +18,7 @@ struct TripDetailView: View {
     @State private var exportError: String?
     @State private var showAddExpense = false
     @State private var showEditTrip = false
+    @State private var showEditProfile = false
     @State private var showSignInAlert = false
     @State private var protectedIntent: ProtectedIntent?
     @State private var scrollToSettle = false
@@ -113,10 +114,18 @@ struct TripDetailView: View {
                                     detailTabPicker
                                     switch detailTab {
                                     case .overview:
-                                        FirstTripChecklist(trip: trip, userID: store.currentUser.id,
-                                                           onMembers: { guidePath.append(.members) },
-                                                           onExpense: { requireAuthentication(for: .addExpense) },
-                                                           onBalances: { guidePath.append(.balances) })
+                                        let trimmedUserName = store.currentUser.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let needsName = trimmedUserName.isEmpty || trimmedUserName == String(localized: "Traveler")
+                                        FirstTripChecklist(
+                                            trip: trip,
+                                            userID: store.currentUser.id,
+                                            isCreator: store.isCreator(of: trip),
+                                            needsDisplayName: needsName,
+                                            onMembers: { guidePath.append(.members) },
+                                            onExpense: { requireAuthentication(for: .addExpense) },
+                                            onBalances: { guidePath.append(.balances) },
+                                            onSetName: { showEditProfile = true }
+                                        )
                                         overviewBentoGrid(trip)
                                         recentExpensesCard(trip)
                                     case .feed:
@@ -193,6 +202,9 @@ struct TripDetailView: View {
             }
             .sheet(isPresented: $showEditTrip) {
                 EditTripView(tripID: tripID)
+            }
+            .sheet(isPresented: $showEditProfile) {
+                EditProfileView(initialSection: nil)
             }
             .sheet(isPresented: $showSettleInfo) {
                 SettleMathInfoView()
@@ -478,23 +490,24 @@ struct TripDetailView: View {
     ///   and expenses (`recentExpensesCard`) so avatars, names, and buttons never wrap.
     @ViewBuilder
     private func overviewBentoGrid(_ trip: Trip) -> some View {
+        let settlements = trip.settlements()
         if dynamicTypeSize.isAccessibilitySize {
             budgetOverviewCard(trip)
-            balancesCard(trip, preview: true).id("settle")
+            balancesCard(trip, settlements: settlements, preview: true).id("settle")
             itineraryCard(trip)
             crewBentoCard(trip)
         } else {
             VStack(spacing: Theme.Space.content) {
                 HStack(spacing: Theme.Space.content) {
                     bentoBudgetTile(trip)
-                    bentoBalanceTile(trip)
+                    bentoBalanceTile(trip, settlements: settlements)
                 }
                 HStack(spacing: Theme.Space.content) {
                     bentoItineraryTile(trip)
                     bentoCrewTile(trip)
                 }
             }
-            balancesCard(trip, preview: true).id("settle")
+            balancesCard(trip, settlements: settlements, preview: true).id("settle")
         }
     }
 
@@ -558,9 +571,24 @@ struct TripDetailView: View {
         .buttonStyle(.plain)
     }
 
+    private func remainingOwed(for userID: Person.ID, in trip: Trip, settlements: [Settlement]) -> (by: Double, to: Double) {
+        var by = 0.0, to = 0.0
+        for s in settlements {
+            guard s.from.id == userID || s.to.id == userID else { continue }
+            let key = "\(s.from.id.uuidString)->\(s.to.id.uuidString)"
+            let confirmed = (trip.settlementRecords[key] ?? [])
+                .filter { $0.status == .confirmed }
+                .reduce(0.0) { $0 + $1.amount }
+            let remaining = max(0, SplitEngine.roundToTwo(s.amount - confirmed))
+            if s.from.id == userID { by += remaining }
+            if s.to.id == userID { to += remaining }
+        }
+        return (by, to)
+    }
+
     /// Top-Right 1×1 Bento Tile: Net Balance Summary (118pt uniform height).
-    private func bentoBalanceTile(_ trip: Trip) -> some View {
-        let owed = trip.remainingOwed(for: store.currentUser.id)
+    private func bentoBalanceTile(_ trip: Trip, settlements: [Settlement]) -> some View {
+        let owed = remainingOwed(for: store.currentUser.id, in: trip, settlements: settlements)
         let isOwed = owed.to > 0.005
         let iOwe = owed.by > 0.005
 
@@ -800,6 +828,7 @@ struct TripDetailView: View {
 
     private func recentExpensesCard(_ trip: Trip) -> some View {
         let me = store.currentUser.id
+        let membersByID = Dictionary(trip.members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let filteredRecent = trip.expenses
             .filter { expense in
                 switch overviewExpenseFilter {
@@ -843,7 +872,7 @@ struct TripDetailView: View {
                         ExpenseDetailView(tripID: tripID, expense: expense)
                             .toolbar(.visible, for: .navigationBar)
                     } label: {
-                        expenseRow(trip, expense)
+                        expenseRow(trip, expense, payer: membersByID[expense.payerID])
                     }
                     .buttonStyle(.plain)
                 }
@@ -1006,9 +1035,9 @@ struct TripDetailView: View {
     /// amount coloured by your side of it, and one action — Pay when you owe, Paid
     /// (confirm) when you're owed. Your own transfers sort first. Confirmed-paid
     /// transfers drop out of here and reappear under History.
-    private func balancesCard(_ trip: Trip, preview: Bool = false) -> some View {
+    private func balancesCard(_ trip: Trip, settlements precomputed: [Settlement]? = nil, preview: Bool = false) -> some View {
         let me = store.currentUser.id
-        let settlements = trip.settlements()
+        let settlements = (precomputed ?? trip.settlements())
             .filter { !store.isFullySettled(tripID: tripID, $0) }
             .sorted { a, b in
                 let aMine = a.from.id == me || a.to.id == me
@@ -1409,6 +1438,7 @@ struct TripDetailView: View {
     private func expensesCard(_ trip: Trip) -> some View {
         let settled = trip.settlements().filter { store.isFullySettled(tripID: tripID, $0) }
         let filtered = filteredExpenses(in: trip)
+        let membersByID = Dictionary(trip.members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return TripCard(title: "History", icon: "clock.arrow.circlepath") {
             if trip.expenses.isEmpty {
                 Text("No expenses yet")
@@ -1471,7 +1501,7 @@ struct TripDetailView: View {
                         let link = NavigationLink {
                             ExpenseDetailView(tripID: tripID, expense: expense)
                         } label: {
-                            expenseRow(trip, expense)
+                            expenseRow(trip, expense, payer: membersByID[expense.payerID])
                         }
                         .buttonStyle(.plain)
 
@@ -1573,20 +1603,21 @@ struct TripDetailView: View {
     }
 
     private func recentlyDeletedCard(_ trip: Trip) -> some View {
-        TripCard(title: "Recently Deleted (\(trip.deletedExpenses.count))", icon: "trash") {
+        let membersByID = Dictionary(trip.members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return TripCard(title: "Recently Deleted (\(trip.deletedExpenses.count))", icon: "trash") {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Deleted expenses still count toward your budget. Restore one to add it back to the split.")
                     .font(.app(.footnote))
                     .foregroundStyle(.secondary)
                 ForEach(trip.deletedExpenses) { expense in
-                    deletedExpenseRow(trip, expense)
+                    deletedExpenseRow(trip, expense, payer: membersByID[expense.payerID])
                 }
             }
         }
     }
 
-    private func deletedExpenseRow(_ trip: Trip, _ expense: Expense) -> some View {
-        let payer = trip.members.first { $0.id == expense.payerID }
+    private func deletedExpenseRow(_ trip: Trip, _ expense: Expense, payer precomputedPayer: Person? = nil) -> some View {
+        let payer = precomputedPayer ?? trip.members.first { $0.id == expense.payerID }
         let me = store.currentUser.id
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -1621,8 +1652,8 @@ struct TripDetailView: View {
         .padding(.vertical, 4)
     }
 
-    private func expenseRow(_ trip: Trip, _ expense: Expense) -> some View {
-        let payer = trip.members.first { $0.id == expense.payerID }
+    private func expenseRow(_ trip: Trip, _ expense: Expense, payer precomputedPayer: Person? = nil) -> some View {
+        let payer = precomputedPayer ?? trip.members.first { $0.id == expense.payerID }
         let me = store.currentUser.id
         let yourShare = trip.share(for: me, in: expense)
         return (dynamicTypeSize.isAccessibilitySize

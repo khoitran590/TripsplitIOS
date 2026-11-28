@@ -28,7 +28,7 @@ struct ReturningBalances: Equatable {
 @MainActor
 @Observable
 final class OnboardingCoordinator {
-    enum Step: Equatable { case profileSetup, exploreTour, newUserFlow }
+    enum Step: Equatable { case profileSetup, newUserFlow }
     enum Completion: String { case inProgress, interrupted, skipped, completed }
 
     private(set) var step: Step?
@@ -168,10 +168,6 @@ final class OnboardingCoordinator {
         if step == .profileSetup { suspendSetup() }
     }
 
-    func exploreTourFinished() {
-        if step == .exploreTour { step = nil }
-    }
-
     /// A successful join owns the first action; generic setup remains optional.
     func deferSetupForInvitation() {
         suspendSetup()
@@ -183,6 +179,12 @@ final class OnboardingCoordinator {
         returningUserSummary = nil
         offersRefresher = false
         defaults.set(now(), forKey: key("lastOffer"))
+    }
+
+    var hasUnseenGuideUpdate: Bool {
+        guard currentUserID != nil else { return false }
+        let seen = defaults.integer(forKey: key("guideVersion"))
+        return seen > 0 && seen < Self.guideVersion
     }
 
     func guideOpened() {
@@ -216,7 +218,9 @@ final class OnboardingCoordinator {
 
 /// How the user chose to leave the welcome flow.
 enum WelcomeIntent {
-    /// Go straight to the sign-in sheet.
+    /// Go straight to account creation.
+    case signUp
+    /// Go straight to sign-in for returning users.
     case signIn
     /// Look around signed out; Explore gates every account-bound action anyway.
     case browse
@@ -239,10 +243,10 @@ struct WelcomeView: View {
                 HStack {
                     Spacer()
                     Button { onFinish(.browse) } label: {
-                        Text("Browse now")
+                        Text("Browse as guest")
                             .font(.app(.subheadline, .semibold))
                             .foregroundStyle(.primary)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 12)
                             .frame(minWidth: 88, minHeight: 48)
                             .background(Theme.surface, in: .capsule)
                             .overlay {
@@ -252,6 +256,7 @@ struct WelcomeView: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityHint("Opens Explore signed out. Account-only actions will offer sign in when needed.")
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 8)
@@ -312,9 +317,9 @@ struct WelcomeView: View {
     }
 
     private var actions: some View {
-        VStack(spacing: 8) {
-            Button { onFinish(.signIn) } label: {
-                Text("Create an account")
+        VStack(spacing: 10) {
+            Button { onFinish(.signUp) } label: {
+                Text("Get started")
                     .font(.app(.headline))
                     .foregroundStyle(Theme.onAccent)
                     .frame(maxWidth: .infinity, minHeight: 54)
@@ -322,12 +327,12 @@ struct WelcomeView: View {
             .buttonStyle(.plain)
             .actionFill(tint: Theme.accent)
 
-            Button { onFinish(.browse) } label: {
-                Text("Browse without an account")
+            Button { onFinish(.signIn) } label: {
+                Text("I already have an account")
                     .font(.app(.subheadline, .semibold))
                     .foregroundStyle(.primary)
                     .padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, minHeight: 56)
+                    .frame(maxWidth: .infinity, minHeight: 52)
                     .background(Theme.surface, in: .capsule)
                     .overlay {
                         Capsule()
@@ -336,7 +341,7 @@ struct WelcomeView: View {
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Opens Explore signed out. Account-only actions will offer sign in when needed.")
+            .accessibilityHint("Opens sign in for an existing TripSplit account.")
         }
     }
 }
@@ -344,6 +349,7 @@ struct WelcomeView: View {
 /// The sign-in sheet the welcome flow hands off to. `AuthView` covers sign in, sign
 /// up, and password reset; the presenter closes this on success.
 struct WelcomeSignInSheet: View {
+    var initialMode: AuthView.Mode = .signUp
     @Environment(AuthStore.self) private var auth
     @Environment(\.dismiss) private var dismiss
 
@@ -351,7 +357,7 @@ struct WelcomeSignInSheet: View {
         NavigationStack {
             ZStack {
                 AppBackground()
-                AuthView(initialMode: .signUp)
+                AuthView(initialMode: initialMode)
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -366,38 +372,47 @@ struct WelcomeSignInSheet: View {
     }
 }
 
-/// A brief, non-blocking greeting for an account that has signed in here before —
-/// the whole of what a returning user gets in place of the first-run sequence.
-struct WelcomeBackToast: View {
-    let name: String
+/// Priority order for root-level top banners in `ContentView` so at most one banner
+/// occupies the top safe area at a time.
+enum RootTopBanner: Equatable, Sendable {
+    case syncFailure
+    case pendingInvitation
+    case legalUpdate
+    case returningUser
+    case resumeSetup
+    case profileSync
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "hand.wave.fill")
-                .font(.app(.subheadline))
-                .foregroundStyle(Theme.accent)
-            Text("Welcome back,")
-                .font(.app(.subheadline, .semibold))
-            Text(verbatim: name)
-                .font(.app(.subheadline, .semibold))
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .controlSurface(in: .capsule)
-        .accessibilityElement(children: .combine)
+    static func resolve(
+        showSyncFailure: Bool,
+        hasPendingInvitation: Bool,
+        showLegalUpdate: Bool,
+        hasReturningSummary: Bool,
+        showResumeSetup: Bool,
+        showProfileSync: Bool
+    ) -> RootTopBanner? {
+        if showSyncFailure { return .syncFailure }
+        if hasPendingInvitation { return .pendingInvitation }
+        if showLegalUpdate { return .legalUpdate }
+        if hasReturningSummary { return .returningUser }
+        if showResumeSetup { return .resumeSetup }
+        if showProfileSync { return .profileSync }
+        return nil
     }
 }
 
 /// A persistent, dismissible return card. Unknown totals never imply settlement.
 struct ReturningUserBanner: View {
     let summary: ReturningUserSummary
+    var pendingFriendRequests: Int = 0
+    var hasUnseenGuideUpdate: Bool = false
     var onViewTrips: () -> Void
+    var onViewProfile: (() -> Void)? = nil
     var onGuide: () -> Void
     var onDismiss: () -> Void
 
     @Environment(TripStore.self) private var store
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @AppStorage("displayCurrency") private var displayCurrency = "USD"
+    @AppStorage("displayCurrency") private var displayCurrency = DefaultCurrency.preferredCode()
 
     var body: some View {
         Group {
@@ -418,10 +433,20 @@ struct ReturningUserBanner: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(dynamicTypeSize.isAccessibilitySize ? "Welcome back" : "Welcome back, \(summary.displayName)")
-                        .font(.app(.headline))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 8) {
+                        Text(dynamicTypeSize.isAccessibilitySize ? "Welcome back" : "Welcome back, \(summary.displayName)")
+                            .font(.app(.headline))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
+                        if hasUnseenGuideUpdate && !dynamicTypeSize.isAccessibilitySize {
+                            Text("What's new")
+                                .font(.app(.caption2, .bold))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Theme.accent.opacity(0.12), in: .capsule)
+                        }
+                    }
                     if !dynamicTypeSize.isAccessibilitySize { status }
                 }
                 Spacer(minLength: 0)
@@ -436,6 +461,9 @@ struct ReturningUserBanner: View {
                 Button("Quick refresher", action: onGuide)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 resumeButton
+                if pendingFriendRequests > 0, let onViewProfile {
+                    friendRequestsButton(action: onViewProfile)
+                }
                 status.fixedSize(horizontal: false, vertical: true)
             } else {
                 ViewThatFits(in: .horizontal) {
@@ -459,25 +487,38 @@ struct ReturningUserBanner: View {
             }
             .frame(minHeight: 44)
         case .loaded:
+            let activeCount = store.myTrips.count
             let totals = store.homeTotals(in: displayCurrency)
             let balances = ReturningBalances(totals: totals, loadState: store.cloudLoadState)
-            if store.myTrips.isEmpty {
+            let pendingConfirmations = store.pendingSettlementConfirmationsCount
+            if activeCount == 0 {
                 Text("No trips yet. Create a trip or try the quick guide.")
-                    .font(.app(.subheadline))
-            } else if !balances.isComplete {
-                Text("Some exchange rates are unavailable. View each trip for its balance.")
-                    .font(.app(.subheadline))
-                Button("Retry exchange rates") { Task { await store.refreshRates() } }
-                    .frame(minHeight: 44)
-            } else if balances.isSettled {
-                Text("All settled up")
                     .font(.app(.subheadline))
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("You owe \(money(balances.youOwe, displayCurrency))")
-                    Text("You're owed \(money(balances.owedToYou, displayCurrency))")
+                    Text(activeCount == 1 ? "1 active trip" : "\(activeCount) active trips")
+                        .font(.app(.caption, .semibold))
+                        .foregroundStyle(.secondary)
+                    if !balances.isComplete {
+                        Text("Some exchange rates are unavailable. View each trip for its balance.")
+                            .font(.app(.subheadline))
+                        Button("Retry exchange rates") { Task { await store.refreshRates() } }
+                            .frame(minHeight: 44)
+                    } else if balances.isSettled {
+                        Text("All settled up")
+                            .font(.app(.subheadline))
+                    } else {
+                        Text("You owe \(money(balances.youOwe, displayCurrency))")
+                            .font(.app(.subheadline))
+                        Text("You're owed \(money(balances.owedToYou, displayCurrency))")
+                            .font(.app(.subheadline))
+                    }
+                    if pendingConfirmations > 0 {
+                        Text(pendingConfirmations == 1 ? "1 repayment waiting for your confirmation" : "\(pendingConfirmations) repayments waiting for your confirmation")
+                            .font(.app(.caption, .semibold))
+                            .foregroundStyle(Theme.accent)
+                    }
                 }
-                .font(.app(.subheadline))
             }
         }
     }
@@ -487,161 +528,32 @@ struct ReturningUserBanner: View {
         Button("Quick refresher", action: onGuide)
             .font(.app(.subheadline, .semibold))
             .frame(minHeight: 44)
+        if pendingFriendRequests > 0, let onViewProfile {
+            friendRequestsButton(action: onViewProfile)
+        }
     }
 
-    private var resumeButton: some View {
-        Button(action: onViewTrips) {
-            Text(store.myTrips.isEmpty ? "View Trips" : "Resume trip")
+    private func friendRequestsButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(pendingFriendRequests == 1 ? "1 friend request" : "\(pendingFriendRequests) friend requests")
                 .font(.app(.subheadline, .semibold))
                 .frame(minHeight: 44)
         }
     }
-}
 
-// MARK: - Explore onboarding
-
-/// Moment-of-relevance onboarding for Explore. Unlike the app-wide welcome flow,
-/// this teaches destination discovery and the itinerary builder only when the user
-/// reaches the tab where those actions live.
-struct ExploreOnboardingView: View {
-    let onDismiss: () -> Void
-    let onBuildItinerary: () -> Void
-
-    @State private var page = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AccessibilityFocusState private var pageFocused: Bool
-
-    private struct Page {
-        let icon: String
-        let eyebrow: LocalizedStringKey
-        let title: LocalizedStringKey
-        let message: LocalizedStringKey
-    }
-
-    private let pages = [
-        Page(icon: "globe.americas.fill", eyebrow: "EXPLORE",
-             title: "Find a trip worth taking",
-             message: "Browse curated city guides, search by place or activity, and filter ideas by time and budget."),
-        Page(icon: "heart.fill", eyebrow: "SAVE & SHAPE",
-             title: "Make inspiration yours",
-             message: "Save destinations you love or turn a curated guide into an editable plan with one tap."),
-        Page(icon: "map.fill", eyebrow: "YOUR ITINERARY",
-             title: "Build every day together",
-             message: "Set a shared budget, organize stops by day and time, and invite tripmates to plan with you."),
-    ]
-
-    var body: some View {
-        ZStack {
-            AppBackground()
-            VStack(spacing: 0) {
-                HStack {
-                    Spacer()
-                    Button("Skip", action: onDismiss)
-                        .font(.app(.subheadline, .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
+    private var resumeButton: some View {
+        Button(action: onViewTrips) {
+            Group {
+                if let trip = store.recommendedTrip {
+                    Text("Resume \(trip.name)")
+                } else {
+                    Text("View Trips")
                 }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-
-                TabView(selection: $page) {
-                    ForEach(pages.indices, id: \.self) { index in
-                        explorePage(pages[index], index: index)
-                            .tag(index)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-
-                HStack(spacing: 7) {
-                    ForEach(pages.indices, id: \.self) { index in
-                        Capsule()
-                            .fill(index == page ? Theme.accent : Color.secondary.opacity(0.25))
-                            .frame(width: index == page ? 24 : 7, height: 7)
-                    }
-                }
-                .accessibilityHidden(true)
-                .animation(reduceMotion ? nil : .snappy, value: page)
-                .padding(.bottom, 22)
-
-                Text("Page \(page + 1) of \(pages.count)")
-                    .font(.app(.subheadline))
-                    .padding(.bottom, 12)
-                Button {
-                    if page == pages.count - 1 {
-                        onDismiss()
-                    } else {
-                        withAnimation(reduceMotion ? nil : .snappy) { page += 1 }
-                    }
-                } label: {
-                    Label(page == pages.count - 1 ? "Start exploring" : "Continue",
-                          systemImage: page == pages.count - 1 ? "sparkles" : "chevron.right")
-                        .font(.app(.headline))
-                        .foregroundStyle(Theme.onAccent)
-                        .frame(maxWidth: .infinity, minHeight: 54)
-                }
-                .buttonStyle(.plain)
-                .background(Theme.accent, in: .capsule)
-                .padding(.horizontal, 24)
-
-                if page == pages.count - 1 {
-                    Button(action: onBuildItinerary) {
-                        Label("Or build from scratch", systemImage: "plus")
-                            .font(.app(.subheadline, .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Opens a new blank itinerary")
-                    .transition(.opacity)
-                }
-
-                Spacer().frame(height: 18)
             }
+            .font(.app(.subheadline, .semibold))
+            .lineLimit(1)
+            .frame(minHeight: 44)
         }
-        .interactiveDismissDisabled()
-        .onChange(of: page) { _, _ in pageFocused = true }
-    }
-
-    private func explorePage(_ item: Page, index: Int) -> some View {
-        ScrollView {
-            VStack(spacing: 28) {
-                ZStack {
-                    Circle()
-                        .fill(Theme.accent.opacity(0.12))
-                        .frame(width: 160, height: 160)
-                    Circle()
-                        .stroke(Theme.accent.opacity(0.18), lineWidth: 1)
-                        .frame(width: 196, height: 196)
-                    Image(systemName: item.icon)
-                        .font(.app(size: 64, weight: .medium))
-                        .foregroundStyle(
-                            Theme.accent
-                        )
-                        .symbolEffect(.bounce, value: reduceMotion ? false : page == index)
-                        .accessibilityHidden(true)
-                }
-
-                VStack(spacing: 12) {
-                    Text(item.eyebrow)
-                        .font(.app(.caption, .bold))
-                        .tracking(1.8)
-                        .foregroundStyle(Theme.accent)
-                    Text(item.title)
-                        .font(.app(.largeTitle, .bold))
-                        .accessibilityFocused($pageFocused)
-                        .multilineTextAlignment(.center)
-                    Text(item.message)
-                        .font(.app(.body))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                }
-                .padding(.horizontal, 30)
-                .accessibilityElement(children: .combine)
-            }
-            .padding(.vertical, 20)
-        }
-        .scrollBounceBehavior(.basedOnSize)
     }
 }
 
@@ -652,6 +564,7 @@ enum QuickStartAction: Sendable, Equatable {
     case createTrip
     case sampleTrip
     case explore
+    case joinByLink
 }
 
 /// The three structured phases of first-run onboarding.
@@ -681,6 +594,7 @@ struct NewUserOnboardingView: View {
     @State private var avatarData: Data?
     @State private var isSaving = false
     @State private var featurePage = 0
+    @AppStorage("displayCurrency") private var displayCurrency = DefaultCurrency.preferredCode()
     @AccessibilityFocusState private var contentFocused: Bool
 
     private struct FeatureSlide {
@@ -735,7 +649,7 @@ struct NewUserOnboardingView: View {
                 let footerLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 24))
                 footerLayout {
                     Button("Finish later") { coordinator.suspendSetup(); dismiss() }.frame(minHeight: 44)
-                    Button("Skip setup") { coordinator.skipSetup(); auth.clearPendingDisplayName(); dismiss() }.frame(minHeight: 44)
+                    Button("Skip setup") { skipSetupWithFallback(); dismiss() }.frame(minHeight: 44)
                 }
                 .font(.app(.subheadline))
                 .frame(minHeight: 44)
@@ -800,18 +714,7 @@ struct NewUserOnboardingView: View {
 
             Spacer()
 
-            if step == .identity {
-                Button {
-                    skipIdentityAndAdvance()
-                } label: {
-                    Text("Skip")
-                        .font(.app(.subheadline, .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
-                }
-                .buttonStyle(.plain)
-                .disabled(isSaving)
-            } else if step == .featureTour {
+            if step == .featureTour {
                 Button {
                     withAnimation(reduceMotion ? nil : .snappy) { step = .quickStart }
                 } label: {
@@ -896,6 +799,46 @@ struct NewUserOnboardingView: View {
                             .strokeBorder(.secondary.opacity(0.25), lineWidth: 1)
                     )
                     .padding(.horizontal, 28)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Home currency")
+                                .font(.app(.subheadline, .semibold))
+                            Text("Used to summarize balances across trips.")
+                                .font(.app(.caption))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Menu {
+                            Picker("Home currency", selection: $displayCurrency) {
+                                ForEach(supportedCurrencies, id: \.self) { Text($0).tag($0) }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(verbatim: displayCurrency)
+                                    .font(.app(.subheadline, .semibold))
+                                Image(systemName: "chevron.down")
+                                    .font(.app(.caption2, .bold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(Theme.surface, in: .capsule)
+                            .overlay { Capsule().strokeBorder(Theme.separator, lineWidth: 1) }
+                        }
+                        .accessibilityLabel("Home currency")
+                        .accessibilityValue(Text(verbatim: displayCurrency))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(Theme.surface, in: .rect(cornerRadius: 14))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(Theme.separator, lineWidth: 1)
+                }
+                .padding(.horizontal, 28)
 
                 Spacer(minLength: 20)
 
@@ -1027,10 +970,17 @@ struct NewUserOnboardingView: View {
                 .padding(.horizontal, 24)
                 .padding(.top, 10)
 
-                Button("How TripSplit works") {
+                Button {
                     withAnimation(reduceMotion ? nil : .snappy) { step = .featureTour }
+                } label: {
+                    Label("How TripSplit works", systemImage: "play.circle")
+                        .font(.app(.subheadline, .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(Theme.accent.opacity(0.12), in: .capsule)
                 }
-                .frame(minHeight: 44)
+                .buttonStyle(.plain)
                 ProfileSyncBanner()
                 VStack(spacing: 14) {
                     quickStartOptionCard(
@@ -1039,7 +989,7 @@ struct NewUserOnboardingView: View {
                         badge: "RECOMMENDED",
                         title: "Create your first trip",
                         subtitle: "Set up dates, invite tripmates, and start tracking expenses right away.",
-                        action: { onFinish(.createTrip) }
+                        action: { selectQuickStart(.createTrip) }
                     )
 
                     quickStartOptionCard(
@@ -1048,7 +998,7 @@ struct NewUserOnboardingView: View {
                         badge: "SAMPLE TRIP",
                         title: "Try a practice trip",
                         subtitle: "Practice with a sample receipt, splits, and repayments. Your account stays separate.",
-                        action: { onFinish(.sampleTrip) }
+                        action: { selectQuickStart(.sampleTrip) }
                     )
 
                     quickStartOptionCard(
@@ -1057,8 +1007,18 @@ struct NewUserOnboardingView: View {
                         badge: nil,
                         title: "Browse travel ideas",
                         subtitle: "Get inspired with curated city guides, daily itineraries, and budgets.",
-                        action: { onFinish(.explore) }
+                        action: { selectQuickStart(.explore) }
                     )
+
+                    Button {
+                        selectQuickStart(.joinByLink)
+                    } label: {
+                        Label("Have an invite link?", systemImage: "link")
+                            .font(.app(.subheadline, .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 24)
@@ -1150,16 +1110,27 @@ struct NewUserOnboardingView: View {
         withAnimation(reduceMotion ? nil : .snappy) { step = .quickStart }
     }
 
-    private func skipIdentityAndAdvance() {
+    private func selectQuickStart(_ action: QuickStartAction) {
+        let topic: String = switch action {
+        case .createTrip: "createTrip"
+        case .sampleTrip: "sampleTrip"
+        case .explore: "explore"
+        case .joinByLink: "joinLink"
+        }
+        OnboardingAnalytics.shared.record(.quickStartSelected, source: .setup, topic: topic)
+        onFinish(action)
+    }
+
+    private func skipSetupWithFallback() {
         avatarPick = nil
         isPreparingPhoto = false
         var profile = store.userProfile
-        if profile.displayName.trimmingCharacters(in: .whitespaces).isEmpty {
-            profile.displayName = String(localized: "Traveler")
+        if profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            profile.displayName = trimmedName.isEmpty ? String(localized: "Traveler") : trimmedName
             store.queueProfileSave(profile, imageData: avatarData)
         }
+        coordinator.skipSetup()
         auth.clearPendingDisplayName()
-        withAnimation(reduceMotion ? nil : .snappy) { step = .quickStart }
     }
 
 }

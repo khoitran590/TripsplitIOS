@@ -335,24 +335,49 @@ final class ItineraryPinPlacer {
         guard !jobs.isEmpty else { return }
         let location = trip.location?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let destination = location.isEmpty ? nil : await DestinationResolver.shared.resolve(location)
+        var staged: [(original: ItineraryStop, match: ResolvedItineraryLocation)] = []
+        let batchSize = 5
+
+        func flushStaged() {
+            guard !staged.isEmpty, var latest = store.trip(tripID)?.itinerary else {
+                staged.removeAll()
+                return
+            }
+            var appliedCount = 0
+            for (original, match) in staged {
+                guard let day = latest.days.firstIndex(where: { $0.stops.contains { $0.id == original.id } }),
+                      let index = latest.days[day].stops.firstIndex(where: { $0.id == original.id }),
+                      ItineraryPinPreview.canApplyResolution(from: original, to: latest.days[day].stops[index])
+                else { continue }
+                latest.days[day].stops[index].applyResolvedLocation(match)
+                appliedCount += 1
+            }
+            staged.removeAll()
+            if appliedCount > 0 {
+                store.updateItinerary(latest, in: tripID)
+                progress[tripID]?.placed += appliedCount
+            }
+        }
+
         for original in jobs {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                flushStaged()
+                return
+            }
             let match = await ItineraryLocationResolver.shared.resolve(
                 for: original, tripLocation: trip.location, destination: destination
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                flushStaged()
+                return
+            }
             progress[tripID]?.done += 1
-            // Merge only this stop into the latest plan; an edit made while MapKit
-            // was searching wins over the pin found for the old version.
-            guard let match,
-                  var latest = store.trip(tripID)?.itinerary,
-                  let day = latest.days.firstIndex(where: { $0.stops.contains { $0.id == original.id } }),
-                  let index = latest.days[day].stops.firstIndex(where: { $0.id == original.id }),
-                  ItineraryPinPreview.canApplyResolution(from: original, to: latest.days[day].stops[index])
-            else { continue }
-            latest.days[day].stops[index].applyResolvedLocation(match)
-            store.updateItinerary(latest, in: tripID)
-            progress[tripID]?.placed += 1
+            guard let match else { continue }
+            staged.append((original, match))
+            if staged.count >= batchSize {
+                flushStaged()
+            }
         }
+        flushStaged()
     }
 }

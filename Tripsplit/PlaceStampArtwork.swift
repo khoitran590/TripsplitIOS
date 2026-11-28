@@ -42,6 +42,33 @@ enum PlaceRegion {
             .filter { word in !word.contains(where: \.isNumber) && word.contains(where: \.isLetter) }
     }
 
+    /// Cached map of lowercased localized region names to ISO codes for the active
+    /// `Locale.current`, avoiding ~250 `localizedString(forRegionCode:)` calls per stamp.
+    private static let regionLock = NSLock()
+    private static var cachedRegionLocaleID: String?
+    private static var cachedRegionLookup: [String: String] = [:]
+
+    private static func isoCodeForLocalizedRegion(_ region: String) -> String? {
+        let locale = Locale.current
+        let localeID = locale.identifier
+        let key = region.lowercased()
+        regionLock.lock()
+        if cachedRegionLocaleID != localeID {
+            var table: [String: String] = [:]
+            table.reserveCapacity(Locale.Region.isoRegions.count)
+            for iso in Locale.Region.isoRegions {
+                if let localized = locale.localizedString(forRegionCode: iso.identifier)?.lowercased() {
+                    table[localized] = iso.identifier
+                }
+            }
+            cachedRegionLookup = table
+            cachedRegionLocaleID = localeID
+        }
+        let match = cachedRegionLookup[key]
+        regionLock.unlock()
+        return match
+    }
+
     /// The ISO code for the region, or nil when it is not a country ("California" is a
     /// state, so the sticker falls back to initials).
     static func isoCode(forRegionIn name: String) -> String? {
@@ -52,9 +79,7 @@ enum PlaceRegion {
             return usStateCodes.contains(code) ? "US" : code
         }
         let region = words.joined(separator: " ")
-        return Locale.Region.isoRegions.first {
-            Locale.current.localizedString(forRegionCode: $0.identifier)?.caseInsensitiveCompare(region) == .orderedSame
-        }?.identifier
+        return isoCodeForLocalizedRegion(region)
     }
 
     /// Languages to read a place name in: the region's, plus English, plus whatever the
@@ -204,12 +229,23 @@ enum PlaceTheme {
         "PW", "FM", "MH", "KI", "TV", "NR", "MT", "CY", "GU", "MP", "AS", "BL", "MF",
     ]
 
+    private static let themeCacheLock = NSLock()
+    private static var inferredThemeCache: [String: PlaceTheme] = [:]
+
     /// Generalizes a place name to a theme by scoring every term that matches, weighted
     /// by where it appears: the place itself counts double the region suffix, and a term
     /// in the head-noun position for its language (last word in English/German, first in
     /// Romance languages) gets a bonus. Unrecognized names read as a city, which is what
     /// most typed destinations ("Los Angeles", "Osaka") actually are.
     static func inferred(from name: String) -> PlaceTheme {
+        let cacheKey = "\(Locale.current.identifier)|\(name)"
+        themeCacheLock.lock()
+        if let hit = inferredThemeCache[cacheKey] {
+            themeCacheLock.unlock()
+            return hit
+        }
+        themeCacheLock.unlock()
+
         let components = name.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         let head = components.first ?? name
         let tail = components.dropFirst().joined(separator: " ")
@@ -231,7 +267,13 @@ enum PlaceTheme {
             bestScore = scores[theme] ?? 0
             best = theme
         }
-        return bestScore > 0 ? best : .city
+        let resolved = bestScore > 0 ? best : .city
+
+        themeCacheLock.lock()
+        if inferredThemeCache.count >= 512 { inferredThemeCache.removeAll(keepingCapacity: true) }
+        inferredThemeCache[cacheKey] = resolved
+        themeCacheLock.unlock()
+        return resolved
     }
 
     /// Adds every matching term's score for one part of the name.

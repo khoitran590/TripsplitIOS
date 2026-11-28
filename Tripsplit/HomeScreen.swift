@@ -5,6 +5,7 @@ import SwiftUI
 struct HomeScreen: View {
     var isActive = true
     var onBrowseIdeas: () -> Void = {}
+    var onJoinByLink: () -> Void = {}
     @Environment(TripStore.self) private var store
     @Environment(AuthStore.self) private var auth
     @Environment(OnboardingCoordinator.self) private var onboarding
@@ -33,28 +34,27 @@ struct HomeScreen: View {
     @State private var isSelectingTransactions = false
     @State private var selectedTransactionIDs: Set<Transaction.ID> = []
     @State private var transactionsPendingDelete: [Transaction]?
+    @AppStorage("displayCurrency") private var displayCurrency = "USD"
 
     private var highContrastInk: Color { colorScheme == .dark ? .white : .black }
     private var highContrastSurface: Color { colorScheme == .dark ? .black : .white }
 
     var body: some View {
-        Group {
-            if isActive {
-                homeContent
-            } else {
-                Color.clear.ignoresSafeArea()
-            }
-        }
+        homeContent
     }
 
     private var homeContent: some View {
-        NavigationStack {
+        let activeTrips = store.myTrips
+        let totals = activeTrips.isEmpty ? TripStore.HomeTotals() : store.homeTotals(in: displayCurrency)
+        return NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.section) {
                     syncBanner
                         .transition(.topBanner(reduceMotion: reduceMotion))
                         .animation(.snappy, value: store.syncState)
-                    BalanceCard()
+                    if auth.isAuthenticated {
+                        BalanceCard(precomputedTotals: totals)
+                    }
                     if isBrandNew {
                         // With nothing to add an expense to, the quick actions, the trips
                         // header and the empty Recent list were four more ways to say
@@ -65,7 +65,7 @@ struct HomeScreen: View {
                         emptyTripsCard
                     } else {
                         quickActions
-                        tripsSection
+                        tripsSection(activeTrips: activeTrips, summaries: totals.tripSummaries)
                         recentTransactions
                     }
                 }
@@ -96,7 +96,12 @@ struct HomeScreen: View {
         }
         .quickGuide(isPresented: $showQuickGuide)
         .sheet(isPresented: $showPractice) {
-            PracticeTripView()
+            PracticeTripView(
+                onCreateRealTrip: { requestAddTrip() },
+                onPracticeCompleted: {
+                    OnboardingAnalytics.shared.record(.practiceCompleted, source: .trip)
+                }
+            )
         }
         .sheet(isPresented: $showAddTrip, onDismiss: {
             if let created = createdTrip {
@@ -157,7 +162,10 @@ struct HomeScreen: View {
             }
             resumeAuthenticatedAction()
         }) {
-            AuthenticationSheet(reason: "Sign in to create trips and save shared expenses.")
+            AuthenticationSheet(
+                reason: "Sign in to create trips and save shared expenses.",
+                initialMode: resumeAddTripAfterSignIn ? .signUp : .signIn
+            )
         }
         .task(id: onboarding.identityID) { resumeAuthenticatedAction() }
         .task {
@@ -256,7 +264,10 @@ struct HomeScreen: View {
             && !(store.cloudLoadState == .loading && auth.isAuthenticated)
     }
 
-    private var tripsSection: some View {
+    private func tripsSection(
+        activeTrips: [Trip],
+        summaries: [Trip.ID: TripStore.HomeTripSummary]
+    ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Trips")
@@ -280,7 +291,7 @@ struct HomeScreen: View {
 
             }
 
-            if store.myTrips.isEmpty {
+            if activeTrips.isEmpty {
                 if store.cloudLoadState == .loading && auth.isAuthenticated {
                     VStack(spacing: 12) {
                         AppLoadingStateView(
@@ -295,7 +306,7 @@ struct HomeScreen: View {
                     emptyTripsCard
                 }
             } else {
-                tripsBentoGrid
+                tripsBentoGrid(activeTrips: activeTrips, summaries: summaries)
             }
 
             if !store.archivedTrips.isEmpty {
@@ -333,35 +344,42 @@ struct HomeScreen: View {
     /// - When the count is even (2, 4…), trips pair into symmetrical 2-column Bento rows
     ///   (or stack full-width at accessibility text sizes).
     @ViewBuilder
-    private var tripsBentoGrid: some View {
-        if dynamicTypeSize.isAccessibilitySize || store.myTrips.count == 1 {
+    private func tripsBentoGrid(
+        activeTrips: [Trip],
+        summaries: [Trip.ID: TripStore.HomeTripSummary]
+    ) -> some View {
+        if dynamicTypeSize.isAccessibilitySize || activeTrips.count == 1 {
             VStack(spacing: 12) {
-                ForEach(store.myTrips) { trip in
-                    tripBentoCellButton(trip, isCompact: false)
+                ForEach(activeTrips) { trip in
+                    tripBentoCellButton(trip, isCompact: false, summary: summaries[trip.id])
                 }
             }
         } else {
-            let hasHero = store.myTrips.count % 2 == 1
-            let heroTrip = hasHero ? (store.recommendedTrip ?? store.myTrips.first) : nil
-            let gridTrips = heroTrip.map { hero in store.myTrips.filter { $0.id != hero.id } } ?? store.myTrips
+            let hasHero = activeTrips.count % 2 == 1
+            let heroTrip = hasHero ? (store.recommendedTrip ?? activeTrips.first) : nil
+            let gridTrips = heroTrip.map { hero in activeTrips.filter { $0.id != hero.id } } ?? activeTrips
             let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
             VStack(spacing: 12) {
                 if let heroTrip {
-                    tripBentoCellButton(heroTrip, isCompact: false)
+                    tripBentoCellButton(heroTrip, isCompact: false, summary: summaries[heroTrip.id])
                 }
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(gridTrips) { trip in
-                        tripBentoCellButton(trip, isCompact: true)
+                        tripBentoCellButton(trip, isCompact: true, summary: summaries[trip.id])
                     }
                 }
             }
         }
     }
 
-    private func tripBentoCellButton(_ trip: Trip, isCompact: Bool) -> some View {
+    private func tripBentoCellButton(
+        _ trip: Trip,
+        isCompact: Bool,
+        summary: TripStore.HomeTripSummary? = nil
+    ) -> some View {
         Button { selectedTrip = trip } label: {
-            TripRow(trip: trip, currentUserID: store.currentUser.id, isCompact: isCompact)
+            TripRow(trip: trip, currentUserID: store.currentUser.id, isCompact: isCompact, summary: summary)
         }
         .buttonStyle(PressableStyle())
         .accessibilityIdentifier("trip-card-\(trip.id.uuidString)")
@@ -434,6 +452,17 @@ struct HomeScreen: View {
                     Label("Try a practice trip", systemImage: "doc.viewfinder")
                         .font(Theme.Typography.metadata)
                         .foregroundStyle(Theme.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(PressableStyle())
+
+                Button {
+                    onJoinByLink()
+                } label: {
+                    Label("Have an invite link?", systemImage: "link")
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.accent)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(.rect)
                 }
@@ -883,6 +912,7 @@ struct SyncFailureBanner: View {
 }
 
 struct BalanceCard: View {
+    var precomputedTotals: TripStore.HomeTotals? = nil
     @Environment(TripStore.self) private var store
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage("displayCurrency") private var displayCurrency = "USD"
@@ -899,6 +929,10 @@ struct BalanceCard: View {
 
     private enum PickerPurpose { case budget, settle }
 
+    private var currentTotals: TripStore.HomeTotals {
+        precomputedTotals ?? store.homeTotals(in: displayCurrency)
+    }
+
     var body: some View {
         Group {
             if !store.myTrips.isEmpty {
@@ -913,7 +947,7 @@ struct BalanceCard: View {
         }
         .sheet(isPresented: $showBudgetBreakdown, onDismiss: openBreakdownTrip) {
             BudgetByTripSheet(
-                trips: store.homeTotals(in: displayCurrency).budgetTrips,
+                trips: currentTotals.budgetTrips,
                 totalTripCount: store.myTrips.count
             ) { tripID in
                 breakdownTrip = store.trip(tripID)
@@ -946,8 +980,7 @@ struct BalanceCard: View {
 
     @ViewBuilder
     private var bentoTopRow: some View {
-        let totals = store.homeTotals(in: displayCurrency)
-        budgetFace(totals: totals)
+        budgetFace(totals: currentTotals)
             .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
     }
 
@@ -1276,7 +1309,7 @@ struct BalanceCard: View {
         case .budget:
             return store.myTrips.filter { $0.budget(for: store.currentUser.id) <= 0 }
         case .settle:
-            let ids = Set(store.homeTotals(in: displayCurrency).settlementTripIDs)
+            let ids = Set(currentTotals.settlementTripIDs)
             return store.myTrips.filter { ids.contains($0.id) }
         case nil:
             return []
@@ -1294,7 +1327,7 @@ struct BalanceCard: View {
     }
 
     private func startSettleFlow() {
-        let ids = Set(store.homeTotals(in: displayCurrency).settlementTripIDs)
+        let ids = Set(currentTotals.settlementTripIDs)
         let trips = store.myTrips.filter { ids.contains($0.id) }
         if let trip = trips.first, trips.count == 1 {
             selectedTrip = trip
@@ -1489,13 +1522,23 @@ struct TripRow: View {
     private let owedByMe: Double
     private let owedToMe: Double
 
-    init(trip: Trip, currentUserID: Person.ID, isCompact: Bool = false) {
+    init(
+        trip: Trip,
+        currentUserID: Person.ID,
+        isCompact: Bool = false,
+        summary: TripStore.HomeTripSummary? = nil
+    ) {
         self.trip = trip
         self.currentUserID = currentUserID
         self.isCompact = isCompact
-        let budget = trip.budget(for: currentUserID)
-        let spent = trip.spent(for: currentUserID)
-        let owed = trip.remainingOwed(for: currentUserID)
+        let budget = summary?.budget ?? trip.budget(for: currentUserID)
+        let spent = summary?.spent ?? trip.spent(for: currentUserID)
+        let owed: (by: Double, to: Double)
+        if let summary {
+            owed = (summary.owedByMe, summary.owedToMe)
+        } else {
+            owed = trip.remainingOwed(for: currentUserID)
+        }
         self.budget = budget
         self.spent = spent
         self.remaining = budget - spent

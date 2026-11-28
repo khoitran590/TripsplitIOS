@@ -206,46 +206,6 @@ enum ExploreGatedAction: Equatable {
     }
 }
 
-/// A focused sign-in sheet for Explore's account-gated actions: it says *why* an
-/// account is needed, then hosts the standard `AuthView`. The presenter watches
-/// `auth.isAuthenticated` and replays the original action.
-struct ExploreSignInSheet: View {
-    let action: ExploreGatedAction
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            // `AuthView` brings its own ScrollView, so the explanation sits above it
-            // rather than nesting a second scroll view inside one.
-            VStack(spacing: 0) {
-                VStack(spacing: 8) {
-                    Text(action.title)
-                        .font(.app(.title2, .bold))
-                        .multilineTextAlignment(.center)
-                    Text(action.message)
-                        .font(Theme.Typography.secondary)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 12)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isHeader)
-
-                AuthView()
-            }
-            .background { AppBackground() }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-        }
-    }
-}
-
 /// The Explore tab's filter sheet — the complete filter surface. Every facet here
 /// is also reachable from a quick chip, and both edit the same state.
 struct ExploreFilterSheet: View {

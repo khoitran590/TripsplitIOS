@@ -115,6 +115,17 @@ actor AIConsentService {
         return try JSONDecoder().decode(Bool.self, from: data)
     }
 
+    /// Hydrates device-local `AIConsentPreferences` from the server so returning users
+    /// signing in on a new device aren't re-prompted for AI disclosures they already granted.
+    func syncLocalPreferences(userID: UUID, accessToken: String) async {
+        for purpose in AIConsentPurpose.allCases {
+            guard !AIConsentPreferences.hasDecision(purpose, userID: userID) else { continue }
+            if let granted = try? await hasConsent(purpose, accessToken: accessToken), granted {
+                AIConsentPreferences.setGranted(true, purpose: purpose, userID: userID)
+            }
+        }
+    }
+
     private func rpc(_ name: String, purpose: AIConsentPurpose, accessToken: String,
                      body: [String: Any]) async throws -> Data {
         guard let url = URL(string: "\(SupabaseConfig.url)/rest/v1/rpc/\(name)") else {

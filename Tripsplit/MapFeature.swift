@@ -44,6 +44,43 @@ private struct MapSearchCache: Codable {
     var places: [SavedMapPlace]
 }
 
+/// Memoizes decoded `@AppStorage` JSON blobs by raw `Data` equality so render passes
+/// don't repeatedly run `JSONDecoder` + `Set` construction on every stop check.
+@MainActor
+private final class MapDecodedMemos {
+    struct Entry<Value> {
+        var data: Data?
+        var value: Value
+    }
+
+    var recentSearches = Entry<[String]>(data: nil, value: [])
+    var validatedStops = Entry<Set<String>>(data: nil, value: [])
+    var confirmedStops = Entry<Set<String>>(data: nil, value: [])
+    var correctedStops = Entry<Set<String>>(data: nil, value: [])
+    var resolvedCache = Entry<[String: ResolvedItineraryLocation]>(data: nil, value: [:])
+
+    func stringArray(for data: Data, entry: ReferenceWritableKeyPath<MapDecodedMemos, Entry<[String]>>) -> [String] {
+        if self[keyPath: entry].data == data { return self[keyPath: entry].value }
+        let decoded = (try? JSONDecoder().decode([String].self, from: data)) ?? []
+        self[keyPath: entry] = Entry(data: data, value: decoded)
+        return decoded
+    }
+
+    func stringSet(for data: Data, entry: ReferenceWritableKeyPath<MapDecodedMemos, Entry<Set<String>>>) -> Set<String> {
+        if self[keyPath: entry].data == data { return self[keyPath: entry].value }
+        let decoded = Set((try? JSONDecoder().decode([String].self, from: data)) ?? [])
+        self[keyPath: entry] = Entry(data: data, value: decoded)
+        return decoded
+    }
+
+    func resolvedLocations(for data: Data) -> [String: ResolvedItineraryLocation] {
+        if resolvedCache.data == data { return resolvedCache.value }
+        let decoded = (try? JSONDecoder().decode([String: ResolvedItineraryLocation].self, from: data)) ?? [:]
+        resolvedCache = Entry(data: data, value: decoded)
+        return decoded
+    }
+}
+
 @MainActor
 private final class MapSearchCompleter: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
     @Published private(set) var suggestions: [MKLocalSearchCompletion] = []
@@ -163,6 +200,7 @@ struct MapScreen: View {
     @State private var detailedRouteCache: [String: [CLLocationCoordinate2D]] = [:]
     @State private var isLoadingDetailedRoute = false
     @State private var isTripDrawerExpanded = false
+    @State private var decodedMemos = MapDecodedMemos()
     @AppStorage("mapRecentSearches") private var recentSearchesData = Data()
     @AppStorage("mapLastSearchCache") private var lastSearchCacheData = Data()
     @AppStorage("mapValidatedItineraryStops") private var validatedItineraryStopsData = Data()
@@ -274,10 +312,12 @@ struct MapScreen: View {
     private var locatedStopCount: Int { selectedDayStops.filter { $0.coordinate != nil }.count }
 
     private var unreviewedAutomaticStop: ItineraryStop? {
-        selectedDayStops.first { stop in
-            stop.locationSource == .automatic
-                && !confirmedAutomaticStopKeys.contains(automaticReviewKey(for: stop))
-                && !correctedAutomaticStopKeys.contains(automaticReviewKey(for: stop))
+        let confirmed = confirmedAutomaticStopKeys
+        let corrected = correctedAutomaticStopKeys
+        return selectedDayStops.first { stop in
+            guard stop.locationSource == .automatic else { return false }
+            let key = automaticReviewKey(for: stop)
+            return !confirmed.contains(key) && !corrected.contains(key)
         }
     }
 
@@ -565,9 +605,19 @@ struct MapScreen: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            topControls
-                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: activeCategory)
-                .animation(.easeInOut(duration: 0.2), value: showsSearchThisArea)
+            VStack(spacing: 8) {
+                topControls
+                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: activeCategory)
+                    .animation(.easeInOut(duration: 0.2), value: showsSearchThisArea)
+                if !isSearchFocused && mapModel.focus == nil && searchQuery.isEmpty && activeCategory == nil {
+                    OneTimeTipBanner(
+                        key: "tripsplit.mapTip.v1",
+                        icon: "map.fill",
+                        message: "See saved places, trip itinerary stops, and where your group spent money on the map."
+                    )
+                    .padding(.horizontal, 14)
+                }
+            }
         }
         .overlay(alignment: .trailing) {
             VStack(spacing: 10) {
@@ -970,7 +1020,7 @@ struct MapScreen: View {
     }
 
     private var recentSearches: [String] {
-        (try? JSONDecoder().decode([String].self, from: recentSearchesData)) ?? []
+        decodedMemos.stringArray(for: recentSearchesData, entry: \.recentSearches)
     }
 
     private var recentSearchChips: some View {
@@ -1783,11 +1833,11 @@ struct MapScreen: View {
     }
 
     private var confirmedAutomaticStopKeys: Set<String> {
-        Set((try? JSONDecoder().decode([String].self, from: confirmedAutomaticStopsData)) ?? [])
+        decodedMemos.stringSet(for: confirmedAutomaticStopsData, entry: \.confirmedStops)
     }
 
     private var correctedAutomaticStopKeys: Set<String> {
-        Set((try? JSONDecoder().decode([String].self, from: correctedAutomaticStopsData)) ?? [])
+        decodedMemos.stringSet(for: correctedAutomaticStopsData, entry: \.correctedStops)
     }
 
     private func automaticReviewKey(for stop: ItineraryStop) -> String {
@@ -1861,11 +1911,15 @@ struct MapScreen: View {
         let requestKey = activeItineraryResolutionKey
         let generation = UUID()
         itineraryResolutionGeneration = generation
-        let jobs = itinerary.days[dayIndex].stops.filter {
-            !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !(($0.isUserPlaced || $0.locationSource == .userSelected) && $0.coordinate != nil)
-                && ($0.coordinate == nil || !validatedItineraryStopKeys.contains(itineraryValidationKey(for: $0, trip: trip)))
-                && !unmatchedItineraryStopKeys.contains(itineraryValidationKey(for: $0, trip: trip))
+        let validatedKeys = validatedItineraryStopKeys
+        let jobs = itinerary.days[dayIndex].stops.filter { stop in
+            guard !stop.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !((stop.isUserPlaced || stop.locationSource == .userSelected) && stop.coordinate != nil) else {
+                return false
+            }
+            let validationKey = itineraryValidationKey(for: stop, trip: trip)
+            return (stop.coordinate == nil || !validatedKeys.contains(validationKey))
+                && !unmatchedItineraryStopKeys.contains(validationKey)
         }
         isResolvingItineraryLocations = !jobs.isEmpty
         defer {
@@ -1880,13 +1934,78 @@ struct MapScreen: View {
                   let destination else { return true }
             return !ItineraryPinScope.isInScope(candidate: coordinate, candidateRegion: stop.address, destination: destination)
         }
+        var stagedResolutions: [(original: ItineraryStop, match: ResolvedItineraryLocation)] = []
+        var stagedOutOfScopeClears: [ItineraryStop] = []
+        var didFitFirstPreview = false
+
+        func flushStagedChanges() {
+            guard !stagedResolutions.isEmpty || !stagedOutOfScopeClears.isEmpty,
+                  let latestTrip = store.trip(tripID),
+                  var latest = latestTrip.itinerary,
+                  let currentDay = latest.days.firstIndex(where: { $0.id == dayID }) else { return }
+
+            var updatedValidatedKeys = validatedItineraryStopKeys
+            var didMutateItinerary = false
+            var didUpdateValidatedKeys = false
+
+            for cleared in stagedOutOfScopeClears {
+                guard let index = latest.days[currentDay].stops.firstIndex(where: { $0.id == cleared.id }) else { continue }
+                let current = latest.days[currentDay].stops[index]
+                guard ItineraryPinPreview.canApplyResolution(from: cleared, to: current),
+                      current.locationSource != .placeIdentifier else { continue }
+                var unresolved = current
+                unresolved.latitude = nil
+                unresolved.longitude = nil
+                unresolved.address = nil
+                unresolved.placeIdentifier = nil
+                unresolved.resolvedName = nil
+                unresolved.resolutionConfidence = nil
+                unresolved.locationSource = nil
+                unresolved.resolutionVersion = nil
+                latest.days[currentDay].stops[index] = unresolved
+                unmatchedItineraryStopKeys.insert(itineraryValidationKey(for: unresolved, trip: latestTrip))
+                resolvedStopPreviews[cleared.id] = nil
+                didMutateItinerary = true
+            }
+
+            for (original, match) in stagedResolutions {
+                guard let index = latest.days[currentDay].stops.firstIndex(where: { $0.id == original.id }) else { continue }
+                let current = latest.days[currentDay].stops[index]
+                guard ItineraryPinPreview.canApplyResolution(from: original, to: current) else { continue }
+                var resolved = current
+                resolved.applyResolvedLocation(match)
+                latest.days[currentDay].stops[index] = resolved
+                if updatedValidatedKeys.insert(itineraryValidationKey(for: resolved, trip: latestTrip)).inserted {
+                    didUpdateValidatedKeys = true
+                }
+                resolvedStopPreviews[original.id] = nil
+                didMutateItinerary = true
+            }
+
+            stagedResolutions.removeAll()
+            stagedOutOfScopeClears.removeAll()
+
+            if didUpdateValidatedKeys {
+                validatedItineraryStopsData = (try? JSONEncoder().encode(Array(updatedValidatedKeys))) ?? Data()
+            }
+            if didMutateItinerary {
+                store.updateItinerary(latest, in: tripID)
+            }
+        }
+
         for original in pending {
-            guard !Task.isCancelled, requestKey == activeItineraryResolutionKey else { return }
+            guard !Task.isCancelled, requestKey == activeItineraryResolutionKey else {
+                flushStagedChanges()
+                return
+            }
             let match = await bestItineraryLocation(for: original, trip: trip, destination: destination)
             guard !Task.isCancelled, requestKey == activeItineraryResolutionKey,
-                  var latest = store.trip(tripID)?.itinerary,
+                  let latest = store.trip(tripID)?.itinerary,
                   let currentDay = latest.days.firstIndex(where: { $0.id == dayID }),
-                  let index = latest.days[currentDay].stops.firstIndex(where: { $0.id == original.id }) else { return }
+                  let index = latest.days[currentDay].stops.firstIndex(where: { $0.id == original.id }) else {
+                flushStagedChanges()
+                return
+            }
             let current = latest.days[currentDay].stops[index]
             guard ItineraryPinPreview.canApplyResolution(from: original, to: current) else { continue }
             guard let match else {
@@ -1903,23 +2022,23 @@ struct MapScreen: View {
                     unresolved.resolutionConfidence = nil
                     unresolved.locationSource = nil
                     unresolved.resolutionVersion = nil
-                    latest.days[currentDay].stops[index] = unresolved
-                    unmatchedItineraryStopKeys.insert(itineraryValidationKey(for: unresolved, trip: trip))
-                    store.updateItinerary(latest, in: tripID)
+                    resolvedStopPreviews[original.id] = unresolved
+                    stagedOutOfScopeClears.append(original)
                 }
                 continue
             }
-            var resolved = current
-            resolved.applyResolvedLocation(match)
-            latest.days[currentDay].stops[index] = resolved
-            // Merge only this stop's location into the latest itinerary; edits made
-            // while Apple Maps was searching must never be replaced by an old copy.
-            var keys = validatedItineraryStopKeys
-            keys.insert(itineraryValidationKey(for: resolved, trip: trip))
-            validatedItineraryStopsData = (try? JSONEncoder().encode(Array(keys))) ?? Data()
-            store.updateItinerary(latest, in: tripID)
-            fitTripCamera()
+            var resolvedPreview = current
+            resolvedPreview.applyResolvedLocation(match)
+            // Show the resolved pin immediately via preview state, then persist all
+            // resolved stops in one batch so TripStore doesn't cascade N saves.
+            resolvedStopPreviews[original.id] = resolvedPreview
+            stagedResolutions.append((original, match))
+            if !didFitFirstPreview {
+                didFitFirstPreview = true
+                fitTripCamera()
+            }
         }
+        flushStagedChanges()
         fitTripCamera()
     }
 
@@ -1953,7 +2072,7 @@ struct MapScreen: View {
     }
 
     private var resolvedItineraryCache: [String: ResolvedItineraryLocation] {
-        (try? JSONDecoder().decode([String: ResolvedItineraryLocation].self, from: resolvedItineraryCacheData)) ?? [:]
+        decodedMemos.resolvedLocations(for: resolvedItineraryCacheData)
     }
 
     private func itineraryLocationCacheKey(for stop: ItineraryStop, trip: Trip) -> String {
@@ -1972,7 +2091,7 @@ struct MapScreen: View {
     }
 
     private var validatedItineraryStopKeys: Set<String> {
-        Set((try? JSONDecoder().decode([String].self, from: validatedItineraryStopsData)) ?? [])
+        decodedMemos.stringSet(for: validatedItineraryStopsData, entry: \.validatedStops)
     }
 
     /// The version prefix retires every key written by the ungated resolver, so stops

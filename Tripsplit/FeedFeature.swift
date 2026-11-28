@@ -116,7 +116,17 @@ extension FeedPost {
         return parts.joined(separator: "\n")
     }
 
+    private static let parsedContentLock = NSLock()
+    private static var parsedContentCache: [String: FeedParsedContent] = [:]
+
     nonisolated var parsedContent: FeedParsedContent {
+        Self.parsedContentLock.lock()
+        if let hit = Self.parsedContentCache[text] {
+            Self.parsedContentLock.unlock()
+            return hit
+        }
+        Self.parsedContentLock.unlock()
+
         var remaining = text
         var parsedPoll: FeedPoll?
         var parsedExpense: FeedExpenseSnapshot?
@@ -153,11 +163,16 @@ extension FeedPost {
             remaining.removeSubrange(start.lowerBound..<end.upperBound)
         }
 
-        return FeedParsedContent(
+        let parsed = FeedParsedContent(
             caption: remaining.trimmingCharacters(in: .whitespacesAndNewlines),
             poll: parsedPoll,
             expense: parsedExpense
         )
+        Self.parsedContentLock.lock()
+        if Self.parsedContentCache.count >= 512 { Self.parsedContentCache.removeAll(keepingCapacity: true) }
+        Self.parsedContentCache[text] = parsed
+        Self.parsedContentLock.unlock()
+        return parsed
     }
 }
 
@@ -569,14 +584,19 @@ extension TripStore {
         guard let accessToken = try await authorizedAccessToken() else {
             throw AuthError(message: "Sign in to view the trip feed.")
         }
+        let needsBlockedFetch = !hasLoadedBlockedUsers || !append
+        let existingBlocked = blockedUserIDs
         let (page, blocked) = try await withFreshTokenIfNeeded(initialToken: accessToken) { token in
             async let page = FeedRepository.shared.fetchPage(tripID: tripID, accessToken: token, before: cursor)
-            async let blocked = ModerationService.shared.blockedUserIDs(accessToken: token)
+            async let blocked: Set<UUID> = needsBlockedFetch
+                ? ModerationService.shared.blockedUserIDs(accessToken: token)
+                : existingBlocked
             return try await (page, blocked)
         }
         try Task.checkCancellation()
         guard epoch == feedEpoch, feedRequests[tripID] == requestID else { return }
         blockedUserIDs = blocked
+        hasLoadedBlockedUsers = true
         let visible = page.posts.compactMap { filteredPost($0, blocked: blocked) }
         var posts = append ? (feedPostsByTrip[tripID] ?? []).compactMap { filteredPost($0, blocked: blocked) } : []
         let existingIDs = Set(posts.map(\.id))
@@ -1099,6 +1119,15 @@ struct TripFeedView: View {
         }
     }
 
+    private func feedFeaturePill(_ title: LocalizedStringKey, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .font(.app(.caption, .semibold))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Theme.accent.opacity(0.12), in: .capsule)
+    }
+
     var body: some View {
         FeedComposerCard(tripID: tripID)
 
@@ -1120,11 +1149,18 @@ struct TripFeedView: View {
                 .padding(.vertical, 32)
         } else if posts.isEmpty {
             TripCard(title: "Trip Feed", icon: "photo.on.rectangle.angled") {
-                ContentUnavailableView(
-                    "No posts yet",
-                    systemImage: "photo.on.rectangle.angled",
-                    description: Text("Share photos, tag a stop from your itinerary, or post a quick poll for the group.")
-                )
+                VStack(spacing: 14) {
+                    ContentUnavailableView(
+                        "No posts yet",
+                        systemImage: "photo.on.rectangle.angled",
+                        description: Text("Share trip photos, run quick group polls, tag places, or post an expense summary using the composer above.")
+                    )
+                    HStack(spacing: 8) {
+                        feedFeaturePill("Photos", icon: "photo")
+                        feedFeaturePill("Polls", icon: "chart.bar")
+                        feedFeaturePill("Expenses", icon: "dollarsign.circle")
+                    }
+                }
                 .frame(maxWidth: .infinity)
             }
         } else {

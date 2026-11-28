@@ -11,10 +11,13 @@ struct RootView: View {
     /// Whether an account was already signed in when the app launched. The welcome
     /// flow is for people arriving at the app, not for a session that's already live —
     /// and the Keychain session survives reinstalls, where `hasSeenWelcome` doesn't.
-    @State private var isSignedInAtLaunch = AuthSessionStore.load() != nil
-    /// Set when the welcome flow ends on "Create an account", so `ContentView` can
-    /// open sign-in instead of leaving the user to find it.
-    @State private var startsAtSignIn = false
+    /// Loaded once here and handed to `ContentView` → `AuthStore` so Keychain IPC
+    /// (`SecItemCopyMatching`) runs once at launch rather than twice.
+    @State private var launchSession: AuthSession? = AuthSessionStore.load()
+    private var isSignedInAtLaunch: Bool { launchSession != nil }
+    /// Set when the welcome flow ends on "Get started" or "I already have an account",
+    /// so `ContentView` opens the auth sheet in the matching mode.
+    @State private var initialAuthMode: AuthView.Mode? = nil
     @State private var incomingLink = PendingInvitationStore().load().map { IncomingAppLink(url: $0) }
 
     /// Launch-argument overrides are launch state. SwiftUI re-creates `RootView` whenever
@@ -25,6 +28,7 @@ struct RootView: View {
     init() {
         guard !Self.appliedLaunchOverrides else { return }
         Self.appliedLaunchOverrides = true
+        DefaultCurrency.seedIfNeeded()
 
         let arguments = ProcessInfo.processInfo.arguments
         #if DEBUG
@@ -82,22 +86,30 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            if isActive {
-                if hasSeenWelcome || isSignedInAtLaunch || incomingLink != nil {
-                    ContentView(startsAtSignIn: startsAtSignIn, incomingLink: incomingLink)
-                        .transition(.opacity)
-                } else {
-                    WelcomeView { intent in
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            startsAtSignIn = intent == .signIn
-                            hasSeenWelcome = true
+            if hasSeenWelcome || isSignedInAtLaunch || incomingLink != nil {
+                ContentView(
+                    initialAuthMode: initialAuthMode,
+                    incomingLink: incomingLink,
+                    initialSession: launchSession
+                )
+            } else if isActive {
+                WelcomeView { intent in
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        switch intent {
+                        case .signUp: initialAuthMode = .signUp
+                        case .signIn: initialAuthMode = .signIn
+                        case .browse: initialAuthMode = nil
                         }
+                        hasSeenWelcome = true
                     }
-                    .transition(.opacity)
                 }
-            } else {
+                .transition(.opacity)
+            }
+
+            if !isActive {
                 SplashScreen()
                     .transition(.opacity)
+                    .zIndex(1)
             }
         }
         // In-app language selection: expose the manager and drive SwiftUI's locale so
@@ -109,7 +121,7 @@ struct RootView: View {
             // identity lets reopening the same invitation work after cancellation.
             incomingLink = IncomingAppLink(url: url)
             PendingInvitationStore().save(url)
-            startsAtSignIn = false
+            initialAuthMode = nil
             hasSeenWelcome = true
         }
         .background(KeyboardDismissInstaller())

@@ -26,7 +26,6 @@ struct RecScreen: View {
     @State private var itineraryPrefill: String?
     /// Set when the walkthrough is dismissed via its "build an itinerary" button, so
     /// the builder opens from the cover's `onDismiss` instead of racing its animation.
-    @State private var startPlanningAfterTour = false
     /// The walkthrough: shown automatically as the last step of a new account's
     /// first-run sequence, and on demand from the help button after that.
     @State private var showExploreOnboarding = false
@@ -687,23 +686,7 @@ struct RecScreen: View {
                 ReportContentView(target: target)
                     .preferredColorScheme(colorScheme)
             }
-            // Chaining off `onDismiss` rather than a fixed delay: the previous version
-            // guessed 0.35s for the cover's dismissal, which is a race on a slow device
-            // or with Reduce Motion on.
-            .fullScreenCover(isPresented: $showExploreOnboarding, onDismiss: {
-                guard startPlanningAfterTour else { return }
-                startPlanningAfterTour = false
-                requireAccount(.createItinerary(prefill: nil))
-            }) {
-                ExploreOnboardingView {
-                    showExploreOnboarding = false
-                    onboarding.exploreTourFinished()
-                } onBuildItinerary: {
-                    startPlanningAfterTour = true
-                    showExploreOnboarding = false
-                    onboarding.exploreTourFinished()
-                }
-            }
+            .quickGuide(isPresented: $showExploreOnboarding, initialTopic: .planning)
             .sheet(isPresented: $showFilterSheet) {
                 ExploreFilterSheet(
                     tripLength: $tripLength,
@@ -733,7 +716,9 @@ struct RecScreen: View {
                     onboarding.isPaused = false
                 }
             }) {
-                ExploreSignInSheet(action: pendingAction ?? .createItinerary(prefill: nil))
+                AuthenticationSheet(
+                    reason: (pendingAction ?? .createItinerary(prefill: nil)).message
+                )
             }
             .alert("Couldn’t check this community guide", isPresented: Binding(
                 get: { communityCopyRetry != nil },
@@ -769,14 +754,6 @@ struct RecScreen: View {
             }
             .task(id: savedCommunityRequest) {
                 await loadSavedCommunityGuides(savedCommunityRequest)
-            }
-            // The walkthrough is the last step of the first-run sequence, and this is
-            // the tab that owns it. Keying on the step *and* `isActive` keeps the old
-            // behaviour now that Explore stays mounted: a step queued while another tab
-            // is on top waits, then lands when Explore comes back — rather than throwing
-            // a full-screen cover over whatever the user is actually looking at.
-            .task(id: isActive ? onboarding.visibleStep : nil) {
-                if isActive, onboarding.visibleStep == .exploreTour { showExploreOnboarding = true }
             }
             .onChange(of: navigationPath.count, initial: true) { _, depth in
                 onNavigationDepthChange(depth > 0)

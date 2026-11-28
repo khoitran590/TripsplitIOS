@@ -6,13 +6,14 @@ enum QuickGuideAction: Equatable {
 }
 
 enum QuickGuideTopic: String, CaseIterable, Identifiable {
-    case trips, expenses, balances
+    case trips, expenses, balances, planning
     var id: String { rawValue }
     var title: LocalizedStringKey {
         switch self {
         case .trips: "Create or join a trip"
         case .expenses: "Add and split an expense"
         case .balances: "Understand balances and repay"
+        case .planning: "Discover & plan itineraries"
         }
     }
     var icon: String {
@@ -20,6 +21,7 @@ enum QuickGuideTopic: String, CaseIterable, Identifiable {
         case .trips: "person.2"
         case .expenses: "doc.viewfinder"
         case .balances: "arrow.left.arrow.right"
+        case .planning: "map"
         }
     }
     var navigationTitle: LocalizedStringKey {
@@ -27,6 +29,7 @@ enum QuickGuideTopic: String, CaseIterable, Identifiable {
         case .trips: "Trips"
         case .expenses: "Expenses"
         case .balances: "Balances"
+        case .planning: "Planning"
         }
     }
 }
@@ -34,23 +37,36 @@ enum QuickGuideTopic: String, CaseIterable, Identifiable {
 struct QuickGuideView: View {
     var hasTrip = false
     var canCreateTrip = false
+    var initialTopic: QuickGuideTopic? = nil
     var onAction: ((QuickGuideAction) -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @State private var path: [QuickGuideTopic]
     @State private var openedAt = Date()
     @State private var topicOpenedAt = Date()
     @State private var activeTopic: QuickGuideTopic?
     @State private var reviewedTopics: Set<QuickGuideTopic> = []
     @State private var didTakeAction = false
 
+    init(
+        hasTrip: Bool = false,
+        canCreateTrip: Bool = false,
+        initialTopic: QuickGuideTopic? = nil,
+        onAction: ((QuickGuideAction) -> Void)? = nil
+    ) {
+        self.hasTrip = hasTrip
+        self.canCreateTrip = canCreateTrip
+        self.initialTopic = initialTopic
+        self.onAction = onAction
+        _path = State(initialValue: initialTopic.map { [$0] } ?? [])
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 Section {
                     Text("Pick a task for a quick refresher. You can return to this guide anytime.")
                     ForEach(QuickGuideTopic.allCases) { topic in
-                        NavigationLink {
-                            topicPage(topic)
-                        } label: {
+                        NavigationLink(value: topic) {
                             Label(topic.title, systemImage: topic.icon)
                                 .padding(.vertical, 6)
                         }
@@ -66,6 +82,9 @@ struct QuickGuideView: View {
                 }
             }
             .navigationTitle("Quick guide")
+            .navigationDestination(for: QuickGuideTopic.self) { topic in
+                topicPage(topic)
+            }
             .toolbar { closeToolbar }
             .accessibilityIdentifier("quick-guide")
         }
@@ -115,6 +134,17 @@ struct QuickGuideView: View {
                     Text("Recorded payments stay pending until the recipient taps Confirm paid. Only confirmed payments reduce the remaining balance.")
                     if hasTrip { action("View balances", .balances) }
                 }
+            case .planning:
+                Section("Explore & save guides") {
+                    Text("Browse curated city guides and community itineraries on Explore. Save destinations you like or turn any guide into an editable trip plan with one tap.")
+                }
+                Section("Build days & view on Map") {
+                    Text("Organize stops by day, optionally use AI itinerary planning when enabled, and inspect your stops, saved places, and spending locations on the Map tab.")
+                    if canCreateTrip { action("Create a trip", .createTrip) }
+                }
+                Section("Share memories in Trip Feed") {
+                    Text("Inside any trip, switch to Feed to post photos, run quick group polls, or share an expense summary with your tripmates.")
+                }
             }
             Section {
                 Button(reviewedTopics.contains(topic) ? "Task reviewed" : "I've reviewed this task") {
@@ -156,6 +186,7 @@ struct QuickGuideView: View {
 private struct QuickGuidePresentation: ViewModifier {
     @Binding var isPresented: Bool
     var tripID: Trip.ID?
+    var initialTopic: QuickGuideTopic? = nil
     @Environment(TripStore.self) private var store
     @Environment(AuthStore.self) private var auth
     @Environment(OnboardingCoordinator.self) private var onboarding
@@ -172,10 +203,18 @@ private struct QuickGuidePresentation: ViewModifier {
                 QuickGuideView(
                     hasTrip: tripID != nil || !store.myTrips.isEmpty,
                     canCreateTrip: auth.isAuthenticated,
+                    initialTopic: initialTopic,
                     onAction: { action in pendingAction = action; isPresented = false }
                 )
             }
-            .sheet(isPresented: $showPractice) { PracticeTripView() }
+            .sheet(isPresented: $showPractice) {
+                PracticeTripView(
+                    onCreateRealTrip: auth.isAuthenticated ? { showCreate = true } : nil,
+                    onPracticeCompleted: {
+                        OnboardingAnalytics.shared.record(.practiceCompleted, source: .guide)
+                    }
+                )
+            }
             .sheet(isPresented: $showCreate, onDismiss: {
                 if let id = createdTripID {
                     createdTripID = nil
@@ -210,30 +249,37 @@ struct GuideTripDestination: Identifiable {
 }
 
 extension View {
-    func quickGuide(isPresented: Binding<Bool>, tripID: Trip.ID? = nil) -> some View {
-        modifier(QuickGuidePresentation(isPresented: isPresented, tripID: tripID))
+    func quickGuide(isPresented: Binding<Bool>, tripID: Trip.ID? = nil, initialTopic: QuickGuideTopic? = nil) -> some View {
+        modifier(QuickGuidePresentation(isPresented: isPresented, tripID: tripID, initialTopic: initialTopic))
     }
 }
 
 struct FirstTripChecklist: View {
     let trip: Trip
     let userID: Person.ID
+    var isCreator: Bool = true
+    var needsDisplayName: Bool = false
     var onMembers: () -> Void
     var onExpense: () -> Void
     var onBalances: () -> Void
+    var onSetName: (() -> Void)? = nil
     @AppStorage private var visible: Bool
 
     static func key(userID: Person.ID, tripID: Trip.ID) -> String {
         "tripsplit.firstExpense.\(userID.uuidString.lowercased()).\(tripID.uuidString.lowercased())"
     }
 
-    init(trip: Trip, userID: Person.ID, onMembers: @escaping () -> Void,
-         onExpense: @escaping () -> Void, onBalances: @escaping () -> Void) {
+    init(trip: Trip, userID: Person.ID, isCreator: Bool = true, needsDisplayName: Bool = false,
+         onMembers: @escaping () -> Void, onExpense: @escaping () -> Void,
+         onBalances: @escaping () -> Void, onSetName: (() -> Void)? = nil) {
         self.trip = trip
         self.userID = userID
+        self.isCreator = isCreator
+        self.needsDisplayName = needsDisplayName
         self.onMembers = onMembers
         self.onExpense = onExpense
         self.onBalances = onBalances
+        self.onSetName = onSetName
         _visible = AppStorage(wrappedValue: false, Self.key(userID: userID, tripID: trip.id))
     }
 
@@ -241,59 +287,142 @@ struct FirstTripChecklist: View {
         (trip.members.count > 1 ? 1 : 0) + (trip.expenses.isEmpty ? 0 : 1)
     }
 
+    /// Member-facing balance summary computed strictly via `SplitEngine` (`trip.settlements()`).
+    private var memberBalanceSummary: LocalizedStringKey {
+        guard !trip.expenses.isEmpty else {
+            return "No expenses logged yet. Add one anytime or check back as your group spends."
+        }
+        let settlements = trip.settlements()
+        let owed = SplitEngine.roundToTwo(
+            settlements.filter { $0.from.id == userID }.reduce(0) { $0 + $1.amount }
+        )
+        let credit = SplitEngine.roundToTwo(
+            settlements.filter { $0.to.id == userID }.reduce(0) { $0 + $1.amount }
+        )
+        if owed >= 0.005 {
+            return "Your current balance: you owe \(money(owed, trip.currencyCode))."
+        } else if credit >= 0.005 {
+            return "Your current balance: you're owed \(money(credit, trip.currencyCode))."
+        }
+        return "You're all settled up in this trip so far."
+    }
+
     var body: some View {
         if visible {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Quick setup")
-                            .font(.app(.headline)).accessibilityAddTraits(.isHeader)
-                        Text("\(completedSteps) of 3 steps complete")
-                            .font(Theme.Typography.metadata)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                    Spacer()
-                    Button { visible = false } label: {
-                        Image(systemName: "xmark").frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Dismiss setup checklist")
-                }
-                Button(action: onMembers) {
-                    checklistBentoTile(
-                        done: trip.members.count > 1,
-                        title: trip.members.count > 1 ? "Tripmates added — send invite link" : "Add or invite tripmates",
-                        icon: trip.members.count > 1 ? "checkmark.circle.fill" : "person.badge.plus"
-                    )
-                }
-                .buttonStyle(.plain)
-                Button(action: onExpense) {
-                    checklistBentoTile(
-                        done: !trip.expenses.isEmpty,
-                        title: trip.expenses.isEmpty ? "Add your first expense" : "Expense saved — add another",
-                        icon: trip.expenses.isEmpty ? "plus.circle.fill" : "checkmark.circle.fill"
-                    )
-                }
-                .buttonStyle(.plain)
-                if !trip.expenses.isEmpty {
-                    Button {
-                        visible = false
-                        onBalances()
-                    } label: {
-                        checklistBentoTile(
-                            done: false,
-                            title: "See who owes what",
-                            icon: "arrow.left.arrow.right.circle.fill"
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
+            if isCreator {
+                organizerChecklist
+            } else {
+                memberOrientationCard
             }
-            .font(.app(.subheadline))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .homePanel(cornerRadius: Theme.cardRadius)
-            .accessibilityIdentifier("first-expense-checklist")
         }
+    }
+
+    private var organizerChecklist: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Quick setup")
+                        .font(.app(.headline)).accessibilityAddTraits(.isHeader)
+                    Text("\(completedSteps) of 3 steps complete")
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer()
+                Button { visible = false } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Dismiss setup checklist")
+            }
+            Button(action: onMembers) {
+                checklistBentoTile(
+                    done: trip.members.count > 1,
+                    title: trip.members.count > 1 ? "Tripmates added — send invite link" : "Add or invite tripmates",
+                    icon: trip.members.count > 1 ? "checkmark.circle.fill" : "person.badge.plus"
+                )
+            }
+            .buttonStyle(.plain)
+            Button(action: onExpense) {
+                checklistBentoTile(
+                    done: !trip.expenses.isEmpty,
+                    title: trip.expenses.isEmpty ? "Add your first expense" : "Expense saved — add another",
+                    icon: trip.expenses.isEmpty ? "plus.circle.fill" : "checkmark.circle.fill"
+                )
+            }
+            .buttonStyle(.plain)
+            if !trip.expenses.isEmpty {
+                Button {
+                    visible = false
+                    OnboardingAnalytics.shared.record(.checklistCompleted, source: .trip, userID: userID)
+                    onBalances()
+                } label: {
+                    checklistBentoTile(
+                        done: false,
+                        title: "See who owes what",
+                        icon: "arrow.left.arrow.right.circle.fill"
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .font(.app(.subheadline))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .homePanel(cornerRadius: Theme.cardRadius)
+        .accessibilityIdentifier("first-expense-checklist")
+    }
+
+    private var memberOrientationCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("You joined \(trip.name)")
+                        .font(.app(.headline))
+                        .accessibilityAddTraits(.isHeader)
+                    Text(memberBalanceSummary)
+                        .font(Theme.Typography.metadata)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                Spacer(minLength: 8)
+                Button { visible = false } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Dismiss trip welcome card")
+            }
+            if needsDisplayName, let onSetName {
+                Button(action: onSetName) {
+                    checklistBentoTile(
+                        done: false,
+                        title: "Set your display name",
+                        icon: "person.crop.circle.badge.plus"
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            Button(action: onExpense) {
+                checklistBentoTile(
+                    done: false,
+                    title: "Add an expense you paid",
+                    icon: "plus.circle.fill"
+                )
+            }
+            .buttonStyle(.plain)
+            Button {
+                visible = false
+                onBalances()
+            } label: {
+                checklistBentoTile(
+                    done: false,
+                    title: "See trip balances",
+                    icon: "arrow.left.arrow.right.circle.fill"
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .font(.app(.subheadline))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .homePanel(cornerRadius: Theme.cardRadius)
+        .accessibilityIdentifier("member-orientation-card")
     }
 
     private func checklistBentoTile(done: Bool, title: LocalizedStringKey, icon: String) -> some View {

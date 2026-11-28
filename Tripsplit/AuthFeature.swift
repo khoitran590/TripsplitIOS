@@ -381,6 +381,11 @@ actor AuthService {
         _ = try await send("POST", "/auth/v1/recover", body: ["email": email])
     }
 
+    func resendConfirmation(email: String) async throws {
+        let email = try validateEmail(email)
+        _ = try await send("POST", "/auth/v1/resend", body: ["type": "signup", "email": email])
+    }
+
     /// Exchanges an Apple identity token for a Supabase session (GoTrue's `id_token`
     /// grant). `nonce` is the raw nonce whose SHA-256 hash was sent in the Apple
     /// request; GoTrue verifies it against the token's `nonce` claim.
@@ -629,7 +634,8 @@ final class AuthStore {
         remoteSessionRevoker: @escaping @Sendable (String) async throws -> Void = { accessToken in
             try await AuthService.shared.signOut(accessToken: accessToken)
         },
-        restorePersistedSession: Bool = true
+        restorePersistedSession: Bool = true,
+        preloadedSession: AuthSession? = nil
     ) {
         self.remoteSessionRevoker = remoteSessionRevoker
         UserDefaults.standard.removeObject(forKey: "pendingAppleDisplayName")
@@ -640,6 +646,9 @@ final class AuthStore {
                 refreshToken: "local-demo-only",
                 email: "reviewer@tripsplit.app"
             )
+            lastAuthIntent = .sessionRestored
+        } else if let preloadedSession {
+            session = preloadedSession
             lastAuthIntent = .sessionRestored
         } else if let saved = AuthSessionStore.load() {
             session = saved
@@ -678,6 +687,10 @@ final class AuthStore {
 
     func resetPassword(email: String) async throws {
         try await AuthService.shared.resetPassword(email: email)
+    }
+
+    func resendConfirmation(email: String) async throws {
+        try await AuthService.shared.resendConfirmation(email: email)
     }
 
     func signInWithApple(identityToken: String, nonce: String, displayName: String? = nil) async throws {
@@ -837,6 +850,9 @@ struct AuthView: View {
     @State private var showsPassword = false
     @State private var errorMessage: String?
     @State private var infoMessage: String?
+    @State private var awaitingConfirmationEmail: String?
+    @State private var resendCooldown = 0
+    @State private var isResending = false
     @State private var isWorking = false
     @State private var showPrivacyPolicy = false
     @State private var showTermsOfUse = false
@@ -937,7 +953,7 @@ struct AuthView: View {
                     }
                     .buttonStyle(.plain)
                     if mode == .signUp {
-                        Label("Use 8+ characters with uppercase, lowercase, and a number.",
+                        Label("Use at least 8 characters.",
                               systemImage: BackendSecurity.isStrongPassword(password) ? "checkmark.circle.fill" : "info.circle")
                             .font(.app(.caption))
                             .foregroundStyle(BackendSecurity.isStrongPassword(password) ? Theme.positive : Theme.textSecondary)
@@ -945,6 +961,32 @@ struct AuthView: View {
                 }
             }
 
+            if let confirmationEmail = awaitingConfirmationEmail {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Check your inbox", systemImage: "envelope.badge.fill")
+                        .font(.app(.subheadline, .semibold))
+                        .foregroundStyle(Theme.positive)
+                    Text("We sent a confirmation link to \(Text(verbatim: confirmationEmail)). Confirm your email, then sign in below.")
+                        .font(.app(.footnote))
+                        .foregroundStyle(.primary)
+                    Button {
+                        resendConfirmation(for: confirmationEmail)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isResending { ProgressView().controlSize(.small) }
+                            Text(resendCooldown > 0 ? "Resend email in \(resendCooldown)s" : "Resend confirmation email")
+                                .font(.app(.footnote, .semibold))
+                        }
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.accent)
+                    .disabled(isResending || resendCooldown > 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Theme.positive.opacity(0.12), in: .rect(cornerRadius: 12))
+            }
             if let infoMessage {
                 banner(infoMessage, icon: "checkmark.circle.fill", color: Theme.positive)
             }
@@ -1129,6 +1171,31 @@ struct AuthView: View {
         mode = newMode
         errorMessage = nil
         infoMessage = nil
+        if newMode != .signIn { awaitingConfirmationEmail = nil }
+    }
+
+    private func resendConfirmation(for targetEmail: String) {
+        guard !isResending, resendCooldown == 0 else { return }
+        errorMessage = nil
+        infoMessage = nil
+        isResending = true
+        Task {
+            do {
+                try await auth.resendConfirmation(email: targetEmail)
+                infoMessage = String(localized: "Confirmation email resent.")
+                resendCooldown = 30
+                Task {
+                    while resendCooldown > 0 {
+                        try? await Task.sleep(for: .seconds(1))
+                        guard !Task.isCancelled else { return }
+                        resendCooldown = max(0, resendCooldown - 1)
+                    }
+                }
+            } catch {
+                errorMessage = (error as? AuthError)?.message ?? error.localizedDescription
+            }
+            isResending = false
+        }
     }
 
     private func submit() {
@@ -1136,6 +1203,7 @@ struct AuthView: View {
         infoMessage = nil
         isWorking = true
         let currentMode = mode
+        let normalizedEmail = BackendSecurity.normalizedEmail(email)
         Task {
             do {
                 switch currentMode {
@@ -1145,7 +1213,7 @@ struct AuthView: View {
                     let signedIn = try await auth.signUp(email: email, password: password)
                     if !signedIn {
                         switchMode(.signIn)
-                        infoMessage = "Account created. Check your email to confirm, then log in."
+                        awaitingConfirmationEmail = normalizedEmail
                     }
                 case .forgot:
                     try await auth.resetPassword(email: email)
@@ -1165,6 +1233,7 @@ struct AuthView: View {
 /// lets the presenting screen replay its pending intent.
 struct AuthenticationSheet: View {
     var reason: LocalizedStringKey = "Sign in to continue."
+    var initialMode: AuthView.Mode = .signIn
 
     @Environment(AuthStore.self) private var auth
     @Environment(\.dismiss) private var dismiss
@@ -1180,7 +1249,7 @@ struct AuthenticationSheet: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 24)
                         .padding(.top, 8)
-                    AuthView()
+                    AuthView(initialMode: initialMode)
                 }
             }
             .navigationTitle("Account")
@@ -1301,7 +1370,7 @@ struct ChangePasswordView: View {
     private var passwordsMatch: Bool { newPassword == confirm }
 
     private var canSubmit: Bool {
-        !current.isEmpty && newPassword.count >= 6 && passwordsMatch
+        !current.isEmpty && BackendSecurity.isStrongPassword(newPassword) && passwordsMatch
     }
 
     var body: some View {
@@ -1320,7 +1389,7 @@ struct ChangePasswordView: View {
                 } header: {
                     Text("New password")
                 } footer: {
-                    Text("Must be at least 6 characters.")
+                    Text("Must be at least 8 characters.")
                 }
 
                 if !confirm.isEmpty && !passwordsMatch {
@@ -1367,17 +1436,4 @@ struct ChangePasswordView: View {
     }
 }
 
-// MARK: - Sign-in gating
 
-/// Standard alert shown when a signed-out user taps a feature that needs an
-/// account (creating trips, adding expenses, editing trips). Sign-in itself
-/// lives on the Settings tab, so the alert points there.
-extension View {
-    func signInRequiredAlert(isPresented: Binding<Bool>) -> some View {
-        alert("Sign In Required", isPresented: isPresented) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Sign in from the Profile tab to create trips, add expenses, and edit trips.")
-        }
-    }
-}

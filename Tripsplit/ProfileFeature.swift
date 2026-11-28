@@ -95,37 +95,44 @@ struct ProfileDetailView: View {
             .sorted { ($0.startDate ?? .distantPast) > ($1.startDate ?? .distantPast) }
     }
 
-    private var organizedTrips: [Trip] { myTrips.filter { $0.creatorID == store.currentUser.id } }
-    private var joinedTrips: [Trip] { myTrips.filter { $0.creatorID != store.currentUser.id } }
+    private func organizedTrips(in trips: [Trip]) -> [Trip] {
+        trips.filter { $0.creatorID == store.currentUser.id }
+    }
 
-    private var filteredTrips: [Trip] {
+    private func joinedTrips(in trips: [Trip]) -> [Trip] {
+        trips.filter { $0.creatorID != store.currentUser.id }
+    }
+
+    private func filteredTrips(in trips: [Trip]) -> [Trip] {
         switch tripFilter {
-        case .all: myTrips
-        case .organized: organizedTrips
-        case .joined: joinedTrips
+        case .all: trips
+        case .organized: organizedTrips(in: trips)
+        case .joined: joinedTrips(in: trips)
         }
     }
 
-    /// The numbers behind the stats card.
-    private var stats: ProfileStats {
+    /// The numbers behind the stats card, computed from a single snapshot of places and trips.
+    private func computeStats(places: [VisitedPlace], regions: Set<String>, trips: [Trip]) -> ProfileStats {
         var stats = ProfileStats()
-        stats.places = visitedPlaces.count
-        stats.countries = Set(visitedPlaces.compactMap { PlaceRegion.isoCode(forRegionIn: $0.name) }).count
-        stats.trips = myTrips.count
-        stats.days = ProfileStats.daysAway(in: myTrips)
+        stats.places = places.count
+        stats.countries = regions.count
+        stats.trips = trips.count
+        stats.days = ProfileStats.daysAway(in: trips)
         return stats
     }
 
     /// Every number the passport card can headline, keyed by the stat the owner can pick.
-    private var passportStatValues: [PassportStat: Int] {
-        let stats = stats
-        let regions = Set(visitedPlaces.compactMap { PlaceRegion.isoCode(forRegionIn: $0.name) })
-        let companions = Set(myTrips.flatMap { $0.members.map(\.id) }).subtracting([store.currentUser.id])
+    private func computePassportStatValues(
+        stats: ProfileStats,
+        regions: Set<String>,
+        trips: [Trip]
+    ) -> [PassportStat: Int] {
+        let companions = Set(trips.flatMap { $0.members.map(\.id) }).subtracting([store.currentUser.id])
         return [
             .countries: stats.countries, .trips: stats.trips, .days: stats.days, .places: stats.places,
             .continents: PassportStat.continentCount(forRegionCodes: regions),
             .travelFriends: companions.count,
-            .longestTrip: myTrips.map { ProfileStats.daysAway(in: [$0]) }.max() ?? 0,
+            .longestTrip: trips.map { ProfileStats.daysAway(in: [$0]) }.max() ?? 0,
             .bucketList: store.userProfile.showcase.bucketList.count,
         ]
     }
@@ -150,6 +157,11 @@ struct ProfileDetailView: View {
                         friendsPreviewBanner
                     }
                 case .me:
+                    let places = visitedPlaces
+                    let sortedTrips = myTrips
+                    let regions = Set(places.compactMap { PlaceRegion.isoCode(forRegionIn: $0.name) })
+                    let currentStats = computeStats(places: places, regions: regions, trips: sortedTrips)
+
                     ProfileHeader(person: store.currentUser, imageData: store.profileImageData,
                                   name: displayName, showcase: store.userProfile.showcase,
                                   bio: store.userProfile.bio,
@@ -159,19 +171,19 @@ struct ProfileDetailView: View {
                                   onEditPhoto: { editorTarget = EditProfileTarget(section: .photo) },
                                   onEditCover: { showCoverPicker = true })
 
-                    profileActions
+                    profileActions(stats: currentStats, places: places, regions: regions, trips: sortedTrips)
 
-                    if !stats.isEmpty {
-                        statsCard
+                    if !currentStats.isEmpty {
+                        statsCard(currentStats)
                     }
 
                     IncomingFriendRequestsSection()
 
-                    setupChecklist
+                    setupChecklist(placesCount: places.count)
 
-                    placesSection
+                    placesSection(places)
 
-                    tripsSection
+                    tripsSection(sortedTrips)
 
                     FriendsSection(showsIncomingRequests: false) { token in
                         viewingProfile = SharedProfileLink(token: token)
@@ -186,9 +198,9 @@ struct ProfileDetailView: View {
 
                     bucketListSection
 
-                    badgesSection
+                    badgesSection(currentStats)
 
-                    privateSection
+                    privateSection(hasTrips: !sortedTrips.isEmpty)
                 }
             }
             .padding()
@@ -292,7 +304,12 @@ struct ProfileDetailView: View {
     /// Sharing a profile two ways: the deep link (only useful to someone who has the
     /// app) and a rendered card that reads as a picture anywhere it's posted.
     @ViewBuilder
-    private var shareMenu: some View {
+    private func shareMenu(
+        stats: ProfileStats,
+        places: [VisitedPlace],
+        regions: Set<String>,
+        trips: [Trip]
+    ) -> some View {
         Menu {
             // The old "Preview shared profile" fetched the owner's own link, which the
             // server answers unfiltered for its owner — it showed hidden sections.
@@ -312,8 +329,8 @@ struct ProfileDetailView: View {
                     name: store.currentUser.name.isEmpty ? "TripSplit User" : store.currentUser.name,
                     imageData: store.profileImageData,
                     avatarPath: store.currentUser.avatarURL,
-                    statValues: passportStatValues,
-                    places: visitedPlaces,
+                    statValues: computePassportStatValues(stats: stats, regions: regions, trips: trips),
+                    places: places,
                     shareURL: friends.shareURL()
                 )
             } label: {
@@ -331,7 +348,12 @@ struct ProfileDetailView: View {
 
     /// Labeled Edit and Share, under the identity. They replaced two unlabeled toolbar
     /// glyphs that sat beside Settings.
-    private var profileActions: some View {
+    private func profileActions(
+        stats: ProfileStats,
+        places: [VisitedPlace],
+        regions: Set<String>,
+        trips: [Trip]
+    ) -> some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: 10))
             : AnyLayout(HStackLayout(spacing: 10))
@@ -345,7 +367,7 @@ struct ProfileDetailView: View {
             .buttonStyle(.plain)
             .actionFill(tint: Theme.accent)
 
-            shareMenu
+            shareMenu(stats: stats, places: places, regions: regions, trips: trips)
         }
     }
 
@@ -366,12 +388,12 @@ struct ProfileDetailView: View {
     /// Steps a new profile is still missing, shown until every one is done or dismissed so
     /// a fresh account gets a to-do list instead of a page of zeros.
     @ViewBuilder
-    private var setupChecklist: some View {
+    private func setupChecklist(placesCount: Int) -> some View {
         let steps: [(title: LocalizedStringKey, done: Bool, section: EditProfileSection)] = [
             ("Add a photo", store.profileImageData != nil || store.currentUser.avatarURL != nil, .photo),
             ("Pick your travel style", !store.userProfile.showcase.knownStyles.isEmpty, .styles),
             ("Answer a travel prompt", !store.userProfile.showcase.answeredPrompts.isEmpty, .notes),
-            ("Add 3 places you've been", visitedPlaces.count >= 3, .places),
+            ("Add 3 places you've been", placesCount >= 3, .places),
         ]
         let hasFriend = !friends.friends.isEmpty
         let doneCount = steps.filter(\.done).count + (hasFriend ? 1 : 0)
@@ -556,8 +578,7 @@ struct ProfileDetailView: View {
 
     /// Every earned badge, the one closest to done, and pins for what friends see.
     @ViewBuilder
-    private var badgesSection: some View {
-        let stats = stats
+    private func badgesSection(_ stats: ProfileStats) -> some View {
         let earned = ProfileBadge.earned(for: stats)
         let next = ProfileBadge.nextUp(for: stats).map { badge in
             let progress = badge.progress(stats)
@@ -577,8 +598,7 @@ struct ProfileDetailView: View {
     }
 
     /// The four counts as icon tiles in one card.
-    private var statsCard: some View {
-        let stats = stats
+    private func statsCard(_ stats: ProfileStats) -> some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: 16))
             : AnyLayout(HStackLayout(spacing: 0))
@@ -616,8 +636,8 @@ struct ProfileDetailView: View {
     /// Owner-only rows grouped under one quiet "Only you see this" footer: Balances
     /// (linking to the Trips tab) and Saved places (opening the saved bookmarks sheet).
     @ViewBuilder
-    private var privateSection: some View {
-        let hasBalances = onOpenTrips != nil && !myTrips.isEmpty
+    private func privateSection(hasTrips: Bool) -> some View {
+        let hasBalances = onOpenTrips != nil && hasTrips
         let savedCount = store.userProfile.savedMapPlaces.count + savedDestinations.count
         let hasSaved = savedCount > 0
         if hasBalances || hasSaved {
@@ -626,7 +646,7 @@ struct ProfileDetailView: View {
                     .font(.app(.footnote, .semibold))
                     .foregroundStyle(.secondary)
                 VStack(spacing: 0) {
-                    if let onOpenTrips, !myTrips.isEmpty {
+                    if let onOpenTrips, hasTrips {
                         let totals = store.homeTotals(in: displayCurrency)
                         Button(action: onOpenTrips) {
                             HStack(spacing: 12) {
@@ -726,9 +746,9 @@ struct ProfileDetailView: View {
     }
 
     @ViewBuilder
-    private var placesSection: some View {
+    private func placesSection(_ places: [VisitedPlace]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            PlacesShowcaseSection(title: "Where I've been", places: visitedPlaces,
+            PlacesShowcaseSection(title: "Where I've been", places: places,
                                   favorite: store.userProfile.showcase.favoritePlace,
                                   memory: store.userProfile.showcase.favoriteMemory) {
                 Button { editorTarget = EditProfileTarget(section: .places) } label: { headingDisc("plus") }
@@ -736,7 +756,7 @@ struct ProfileDetailView: View {
                     .accessibilityLabel("Add visited places")
             }
 
-            if visitedPlaces.isEmpty {
+            if places.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Add places you've visited or set a location on your trips.")
                         .font(.app(.subheadline))
@@ -751,24 +771,26 @@ struct ProfileDetailView: View {
     }
 
     @ViewBuilder
-    private var tripsSection: some View {
+    private func tripsSection(_ trips: [Trip]) -> some View {
+        let organized = organizedTrips(in: trips)
+        let joined = joinedTrips(in: trips)
         VStack(alignment: .leading, spacing: 12) {
-            sectionHeading("Trips", count: myTrips.count)
+            sectionHeading("Trips", count: trips.count)
 
             // The section used to vanish entirely when empty, unlike Places and Friends
             // above it, so a new account's profile just stopped mid-page.
-            if myTrips.isEmpty {
+            if trips.isEmpty {
                 Text("Trips you create or join show up here. Start one from the Trips tab.")
                     .font(.app(.subheadline))
                     .foregroundStyle(.secondary)
             } else {
                 // Only worth offering when there's something to tell apart.
-                if !organizedTrips.isEmpty && !joinedTrips.isEmpty {
-                    tripFilterChips
+                if !organized.isEmpty && !joined.isEmpty {
+                    tripFilterChips(allCount: trips.count, organizedCount: organized.count, joinedCount: joined.count)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
-                        ForEach(filteredTrips) { trip in
+                        ForEach(filteredTrips(in: trips)) { trip in
                             Button { selectedTrip = trip } label: {
                                 ProfileTripCard(trip: trip)
                             }
@@ -783,14 +805,14 @@ struct ProfileDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var tripFilterChips: some View {
+    private func tripFilterChips(allCount: Int, organizedCount: Int, joinedCount: Int) -> some View {
         HStack(spacing: 8) {
             ForEach(ProfileTripFilter.allCases) { filter in
                 let selected = tripFilter == filter
                 let count = switch filter {
-                case .all: myTrips.count
-                case .organized: organizedTrips.count
-                case .joined: joinedTrips.count
+                case .all: allCount
+                case .organized: organizedCount
+                case .joined: joinedCount
                 }
                 Button { tripFilter = filter } label: {
                     HStack(spacing: 5) {

@@ -13,6 +13,8 @@ final class DestinationImageCache {
     static let shared = DestinationImageCache()
 
     private let cache = NSCache<NSString, UIImage>()
+    private let inflightLock = NSLock()
+    private var inflight: [Request: Task<UIImage?, Never>] = [:]
 
     private init() {
         cache.countLimit = 60
@@ -45,9 +47,20 @@ final class DestinationImageCache {
 
     func thumbnail(_ request: Request) async -> UIImage? {
         if let hit = cached(request) { return hit }
-        let image = await Task.detached(priority: .userInitiated) {
-            Self.downsampled(request)
-        }.value
+        let task: Task<UIImage?, Never> = {
+            inflightLock.lock()
+            defer { inflightLock.unlock() }
+            if let existing = inflight[request] { return existing }
+            let created = Task.detached(priority: .userInitiated) {
+                Self.downsampled(request)
+            }
+            inflight[request] = created
+            return created
+        }()
+        let image = await task.value
+        inflightLock.lock()
+        inflight[request] = nil
+        inflightLock.unlock()
         guard let image else { return nil }
         cache.setObject(image, forKey: request.cacheKey, cost: Self.cost(of: image))
         return image
@@ -68,7 +81,8 @@ final class DestinationImageCache {
         guard ratio < 1 else { return source }
 
         let target = CGSize(width: source.size.width * ratio, height: source.size.height * ratio)
-        let format = UIGraphicsImageRendererFormat.preferred()
+        let format = UIGraphicsImageRendererFormat.default()
+        format.preferredRange = .standard
         format.scale = request.scale
         format.opaque = true
         return UIGraphicsImageRenderer(size: target, format: format).image { _ in
